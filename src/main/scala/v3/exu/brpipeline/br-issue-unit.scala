@@ -59,7 +59,7 @@ class BrIssueUnit (
         }
         io.dis_ready(u) := allocated
         for (v <- 0 until numIssueSlots) {
-            when(allocated_at(v) && io.dis_fire(u) && io.dis_uops(u).is_br && io.dis_uops(u).rs1_valid && io.dis_uops(u).rs2_valid) {
+            when(allocated_at(v) && io.dis_fire(u) && io.dis_uops(u).is_br && io.dis_uops(u).rs1_readable && io.dis_uops(u).rs2_readable) {
                 slotsio(v).in_uop.valid := true.B
                 slotsio(v).in_uop.bits := io.dis_uops(u)
             }

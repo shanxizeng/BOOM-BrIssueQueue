@@ -136,7 +136,7 @@ class BrIssueSlot (
     result_eq := rs1_data === rs2_data
     result_lt := Cat(Mux(is_unsigned, 0.U(1.W), ~rs1_data(xLen - 1)), rs1_data) < Cat(Mux(is_unsigned, 0.U(1.W), ~rs2_data(xLen - 1)), rs2_data)
 
-    when (valid && rs1_valid && rs2_valid && !IsKilledByBranch(io.brupdate, slot_uop)) {
+    when (valid && rs1_valid && rs2_valid && !io.kill && !IsKilledByBranch(io.brupdate, slot_uop)) {
         brinfo.valid := true.B
         when (Mux(is_eq, result_eq ^ is_neg, result_lt ^ is_neg)) {
             brinfo.pc_sel := PC_BRJMP
