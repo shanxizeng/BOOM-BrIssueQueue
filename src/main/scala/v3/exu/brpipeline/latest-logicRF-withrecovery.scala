@@ -13,7 +13,7 @@ class LatestLogicRFWithRecovery (
     numWritePorts: Int
 ) (implicit p: Parameters) extends BoomModule
 {
-    val pregSz = log2Ceil(numIntPhysRegs)
+    val pregSz = log2Ceil(numIntPhysRegs + 2)
 
     val logicRegs = RegInit(VecInit(Seq.fill(32){0.U(xLen.W)}))
     val phyIdx = RegInit(VecInit(-1.S(pregSz.W) +: Seq.fill(31){-2.S(pregSz.W)}))
