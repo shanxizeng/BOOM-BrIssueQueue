@@ -119,7 +119,7 @@ class LatestLogicRFWithRecovery (
 
         // 使用最新重命名结果更新物理寄存器号
         when (dis_fire(w) && dis_uops(w).dst_rtype === RT_FIX && dis_uops(w).ldst =/= 0.U) {
-            phyIdx(dis_uops(w).ldst) := dis_uops(w).pdst.asSInt
+            phyIdx(dis_uops(w).ldst) := dis_uops(w).pdst.asUInt.pad(pregSz).asSInt
             br_mask(dis_uops(w).ldst) := dis_uops(w).br_mask
         }
     }
