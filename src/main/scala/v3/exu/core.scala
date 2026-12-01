@@ -146,7 +146,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                            jmp_unit.numBypassStages,
                            xLen))
   val rob              = Module(new Rob(
-                           numIrfWritePorts + numFpWakeupPorts + 8, // +memWidth for ll writebacks
+                           numIrfWritePorts + numFpWakeupPorts + maxBrCount,
                            numFpWakeupPorts))
   // Used to wakeup registers in rename and issue. ROB needs to listen to something else.
   val int_iss_wakeups  = Wire(Vec(numIntIssueWakeupPorts, Valid(new ExeUnitResp(xLen))))
@@ -164,8 +164,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                       ))
 
   val br_iss_unit = Module(new BrIssueUnit(
-                      8,
-                      intIssueParam.issueWidth,
+                      maxBrCount,
                       numIrfWritePorts + exe_units.count(_.bypassable) + 1,
                       coreWidth
                     ))
@@ -204,8 +203,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   // --------------------------------------
   // Dealing with branch resolutions
 
-  // The individual branch resolutions from each ALU
-  val brinfos = Reg(Vec(coreWidth + 8, new BrResolutionInfo()))
+  // Individual branch resolutions from the ALUs and BIQ slots.
+  val brinfos = Reg(Vec(exe_units.alu_units.size + maxBrCount, new BrResolutionInfo()))
 
   // "Merged" branch update info from all ALUs
   // brmask contains masks for rapidly clearing mispredicted instructions
@@ -615,6 +614,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(90) := fp_pipeline.io.ready_pop === 14.U
     event_counters.io.event_signals(91) := fp_pipeline.io.ready_pop === 15.U
     event_counters.io.event_signals(92) := fp_pipeline.io.ready_pop === 16.U
+
+    // Events 93–95 are reserved for the former BIQ free-slot backpressure.
   }
 
   //-------------------------------------------------------------
@@ -1006,7 +1007,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                       || ren_stalls(w)
                       || io.lsu.ldq_full(w) && dis_uops(w).uses_ldq
                       || io.lsu.stq_full(w) && dis_uops(w).uses_stq
-                      || !br_iss_unit.io.dis_ready(w)
                       || !(br_read_buffer.io.enq(2 * w).ready && br_read_buffer.io.enq(2 * w + 1).ready)
                       || !dispatcher.io.ren_uops(w).ready
                       || wait_for_empty_pipeline(w)
@@ -1016,7 +1016,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                       || brupdate.b1.mispredict_mask =/= 0.U
                       || brupdate.b2.mispredict
                       || io.ifu.redirect_flush))
-
 
   io.lsu.fence_dmem := (dis_valids zip wait_for_empty_pipeline).map {case (v,w) => v && w} .reduce(_||_)
 
@@ -1032,7 +1031,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         when (ren_stalls(w))                  { printf("[dis%x] " + "ren_stalls\n",          dis_uops(w).debug_pc) }
         when (io.lsu.ldq_full(w) && dis_uops(w).uses_ldq) { printf("[dis%x] " + "ldq_full\n", dis_uops(w).debug_pc) }
         when (io.lsu.stq_full(w) && dis_uops(w).uses_stq) { printf("[dis%x] " + "stq_full\n", dis_uops(w).debug_pc) }
-        when (!br_iss_unit.io.dis_ready(w))   { printf("[dis%x] " + "!br_iss_ready\n",      dis_uops(w).debug_pc) }
         when (!dispatcher.io.ren_uops(w).ready) { printf("[dis%x] " + "!dispatcher_ready\n",dis_uops(w).debug_pc) }
         when (wait_for_empty_pipeline(w))     { printf("[dis%x] " + "wait_empty_pipeline\n", dis_uops(w).debug_pc) }
         when (brupdate.b1.mispredict_mask =/= 0.U) { printf("[dis%x] " + "b1.mispredict\n", dis_uops(w).debug_pc) }
@@ -1094,6 +1092,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   br_iss_unit.io.dis_fire := dis_fire
   br_iss_unit.io.dis_uops := dis_uops
   br_iss_unit.io.brupdate := brupdate
+  for (w <- 0 until coreWidth) {
+    when(dis_fire(w) && BrIssueUnit.usesSlot(dis_uops(w))) {
+      assert(dec_brmask_logic.io.debug_branch_mask(dis_uops(w).br_tag),
+        "BIQ enqueue requires a live branch tag")
+    }
+  }
 
   br_read_buffer.io.enq <> latestLogicRF.io.update_req
 
@@ -1726,11 +1730,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   }
 
 
-  for (i <- 0 until 8) {
+  for (brinfo <- br_iss_unit.io.brinfo) {
     val brwb = Wire(new ExeUnitResp(1))
     brwb := DontCare
-    brwb.uop.rob_idx := br_iss_unit.io.brinfo(i).uop.rob_idx
-    rob.io.wb_resps(cnt).valid := RegNext(br_iss_unit.io.brinfo(i).valid)
+    brwb.uop.rob_idx := brinfo.uop.rob_idx
+    brwb.predicated := false.B
+    rob.io.wb_resps(cnt).valid := RegNext(brinfo.valid)
     rob.io.wb_resps(cnt).bits := RegNext(brwb)
     rob.io.debug_wb_valids(cnt) := false.B
     rob.io.debug_wb_wdata(cnt)  := DontCare
