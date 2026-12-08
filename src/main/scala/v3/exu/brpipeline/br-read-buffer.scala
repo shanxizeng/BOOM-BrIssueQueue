@@ -8,59 +8,73 @@ import org.chipsalliance.cde.config.Parameters
 import boom.v3.common._
 import boom.v3.util._
 
-class BrReadBuffer (
-    val enqWidth: Int,
-    val deqWidth: Int,
-    val bufferSize: Int
-) (implicit p : Parameters) extends BoomModule
+class BrReadRequest(implicit p: Parameters) extends BoomBundle
 {
-    val pregSz = log2Ceil(numIntPhysRegs)
+  val addr = UInt(ipregSz.W)
+  val lreg = UInt(lregSz.W)
+  val br_tag = UInt(brTagSz.W)
+  val br_mask = UInt(maxBrCount.W)
+}
 
-    val io = IO(new Bundle{
-        val enq = Vec(enqWidth, Flipped(DecoupledIO(UInt(pregSz.W))))
-        val deq = Vec(deqWidth, DecoupledIO(UInt(pregSz.W)))
-        val kill = Input(Bool())
-    })
+class BrReadResponse(implicit p: Parameters) extends BoomBundle
+{
+  val req = new BrReadRequest
+  val data = UInt(xLen.W)
+}
 
-    val head = RegInit(0.U(log2Ceil(bufferSize).W))
-    val tail = RegInit(0.U(log2Ceil(bufferSize).W))
-    val size = RegInit(0.U(log2Ceil(bufferSize).W))
+class BrReadBuffer(enqWidth: Int, bufferSize: Int)(implicit p: Parameters) extends BoomModule
+{
+  val io = IO(new Bundle {
+    // Dispatch reserves capacity for all reads of a branch before asserting valid.
+    val enq = Vec(enqWidth, Flipped(Valid(new BrReadRequest)))
+    val free = Output(UInt(log2Ceil(bufferSize + 1).W))
+    val deq = Decoupled(new BrReadRequest)
+    val brupdate = Input(new BrUpdateInfo)
+    val kill = Input(Bool())
+  })
 
-    val slots = Reg(Vec(bufferSize, UInt(pregSz.W)))
+  val head = RegInit(0.U(log2Ceil(bufferSize).W))
+  val tail = RegInit(0.U(log2Ceil(bufferSize).W))
+  val count = RegInit(0.U(log2Ceil(bufferSize + 1).W))
+  val slots = Reg(Vec(bufferSize, new BrReadRequest))
+  val killed = Reg(Vec(bufferSize, Bool()))
 
-    io.enq.map(_.ready := size + enqWidth.asUInt <= bufferSize.asUInt)
+  for (i <- 0 until bufferSize) {
+    killed(i) := killed(i) || IsKilledByBranch(io.brupdate, slots(i).br_mask)
+    slots(i).br_mask := GetNewBrMask(io.brupdate, slots(i).br_mask)
+  }
 
-    var new_tail = tail
-    for (enq_req <- io.enq) {
-        val next_tail = WireInit(new_tail)
-        when(enq_req.valid) {
-            slots(new_tail) := enq_req.bits
-            next_tail := WrapInc(new_tail, bufferSize)
-        }
-        new_tail = next_tail
+  val empty = count === 0.U
+  val headKilled = killed(head) || IsKilledByBranch(io.brupdate, slots(head).br_mask)
+  io.deq.valid := !io.kill && !empty && !headKilled
+  io.deq.bits := slots(head)
+  io.deq.bits.br_mask := GetNewBrMask(io.brupdate, slots(head).br_mask)
+
+  // Drop squashed entries without using a PRF read cycle.
+  val pop = !io.kill && !empty && (headKilled || io.deq.fire)
+  val enqCount = PopCount(io.enq.map(_.valid))
+  io.free := Mux(io.kill, 0.U, bufferSize.U - count)
+  assert(enqCount <= io.free, "Branch read buffer enqueue exceeds available space")
+
+  var nextTail = tail
+  for (req <- io.enq) {
+    when (req.valid) {
+      slots(nextTail) := req.bits
+      slots(nextTail).br_mask := GetNewBrMask(io.brupdate, req.bits.br_mask)
+      killed(nextTail) := false.B
     }
+    nextTail = Mux(req.valid, WrapInc(nextTail, bufferSize), nextTail)
+  }
 
-    var new_head = head
-    for (u <- 0 until deqWidth) {
-        val next_head = WireInit(new_head)
-        io.deq(u).valid := new_head =/= tail && io.deq(u).ready
-        io.deq(u).bits := slots(new_head)
-        when (io.deq(u).valid) {
-            next_head := WrapInc(new_head, bufferSize)
-        }
-        new_head = next_head
-    }
-    // when(io.deq(0).valid) {
-    //     printf("read from rf %x.", io.deq(0).bits);
-    // }
+  when (pop) {
+    head := WrapInc(head, bufferSize)
+  }
+  tail := nextTail
+  count := (count +& enqCount) - pop.asUInt
 
-    head := new_head
-    tail := new_tail
-
-    when(io.kill) {
-        head := 0.U
-        tail := 0.U
-    }
-
-    size := WrapAdd(new_tail, (~new_head) + 1.U, bufferSize)
+  when (io.kill) {
+    head := 0.U
+    tail := 0.U
+    count := 0.U
+  }
 }

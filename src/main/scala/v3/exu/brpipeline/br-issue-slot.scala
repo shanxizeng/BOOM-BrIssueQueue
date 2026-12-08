@@ -14,6 +14,8 @@ class BrIssueSlot (
 {
     val io = IO(new Bundle{
         val in_uop = Flipped(Valid(new MicroOp()))
+        val in_read_pending = Input(UInt(2.W))
+        val refill = Flipped(Valid(new RegisterFileWritePort(ipregSz, xLen)))
 
         val kill = Input(Bool())
         val brupdate = Input(new BrUpdateInfo())
@@ -21,9 +23,14 @@ class BrIssueSlot (
         val write_ports = Flipped(Vec(numWritePorts, Valid(new RegisterFileWritePort(maxPregSz, xLen))))
         val brinfo = Output(new BrResolutionInfo())
         val valid = Output(Bool())
+        val waiting_for_refill = Output(Bool())
+        val waiting_for_writeback = Output(Bool())
     })
 
     val valid = RegInit(false.B)
+    val read_pending = Reg(UInt(2.W))
+    val next_read_pending = Mux(io.in_uop.valid, io.in_read_pending, read_pending)
+    read_pending := next_read_pending
 
     val rs1_valid = Reg(Bool())
     val rs1_data  = Reg(UInt(xLen.W))
@@ -107,15 +114,29 @@ class BrIssueSlot (
     for (wport <- io.write_ports) {
         when (wport.valid) {
             // when (wport.bits.addr === next_rs1) {
-            when (!next_rs1_valid && wport.bits.addr === next_uop.prs1) {
+            when (!next_rs1_valid && !next_read_pending(0) && wport.bits.addr === next_uop.prs1) {
                 rs1_valid := true.B
                 rs1_data  := wport.bits.data
             }
             // when (wport.bits.addr === next_rs2) {
-            when (!next_rs2_valid && wport.bits.addr === next_uop.prs2) {
+            when (!next_rs2_valid && !next_read_pending(1) && wport.bits.addr === next_uop.prs2) {
                 rs2_valid := true.B
                 rs2_data  := wport.bits.data
             }
+        }
+    }
+
+    when (io.refill.valid) {
+        val fillRs1 = read_pending(0) && !rs1_valid && io.refill.bits.addr === slot_uop.prs1
+        val fillRs2 = read_pending(1) && !rs2_valid && io.refill.bits.addr === slot_uop.prs2
+        assert(valid && (fillRs1 || fillRs2), "Branch read response has no waiting operand")
+        when (fillRs1) {
+            rs1_valid := true.B
+            rs1_data := io.refill.bits.data
+        }
+        when (fillRs2) {
+            rs2_valid := true.B
+            rs2_data := io.refill.bits.data
         }
     }
 
@@ -136,7 +157,13 @@ class BrIssueSlot (
     result_eq := rs1_data === rs2_data
     result_lt := Cat(Mux(is_unsigned, 0.U(1.W), ~rs1_data(xLen - 1)), rs1_data) < Cat(Mux(is_unsigned, 0.U(1.W), ~rs2_data(xLen - 1)), rs2_data)
 
-    when (valid && rs1_valid && rs2_valid && !io.kill && !IsKilledByBranch(io.brupdate, slot_uop)) {
+    val live = valid && !io.kill && !IsKilledByBranch(io.brupdate, slot_uop)
+    io.waiting_for_refill := live &&
+        ((!rs1_valid && read_pending(0)) || (!rs2_valid && read_pending(1)))
+    io.waiting_for_writeback := live &&
+        ((!rs1_valid && !read_pending(0)) || (!rs2_valid && !read_pending(1)))
+
+    when (live && rs1_valid && rs2_valid) {
         brinfo.valid := true.B
         when (Mux(is_eq, result_eq ^ is_neg, result_lt ^ is_neg)) {
             brinfo.pc_sel := PC_BRJMP

@@ -18,6 +18,7 @@ class LatestLogicRFWithRecovery (
     val logicRegs = RegInit(VecInit(Seq.fill(32){0.U(xLen.W)}))
     val phyIdx = RegInit(VecInit(-1.S(pregSz.W) +: Seq.fill(31){-2.S(pregSz.W)}))
 
+    val refillPending = RegInit(VecInit(Seq.fill(32){false.B}))
     val br_mask = RegInit(VecInit(Seq.fill(32){0.U(maxBrCount.W)}))
 
     val io = IO(new Bundle{
@@ -39,7 +40,8 @@ class LatestLogicRFWithRecovery (
         
         val write_ports = Flipped(Vec(numWritePorts, Valid(new RegisterFileWritePort(maxPregSz, xLen))))
 
-        val update_req = Vec(plWidth * 2, DecoupledIO(UInt(pregSz.W)))
+        val refill_reqs = Flipped(Vec(plWidth * 2, Valid(new BrReadRequest)))
+        val refill_resp = Flipped(Valid(new BrReadResponse))
     })
 
     val dec_fire = Wire(Vec(plWidth, Bool()))
@@ -56,24 +58,10 @@ class LatestLogicRFWithRecovery (
     val dec_rs2 = Reg(Vec(plWidth, UInt(lregSz.W)))
     val dec_dst = Reg(Vec(plWidth, UInt(lregSz.W)))
     val dec_vld = Reg(Vec(plWidth, Bool()))
-    val dec_is_br = Reg(Vec(plWidth, Bool()))
-
-    // 写回数据
-    // val write_lidx = WireInit(VecInit(Seq.fill(numWritePorts){0.U(5.W)}))
-
-    // for ((wport, index) <- io.write_ports zip write_lidx) {
-    //     for (w <- 1 until 32) {
-    //         when(wport.valid && wport.bits.addr === phyIdx(w).asUInt) {
-    //             index := w.asUInt
-    //         }
-    //     }
-    //     logicRegs(index) := wport.bits.data
-    //     phyIdx(index) := -1.S
-    // }
 
     for (wport <- io.write_ports) {
         for (w <- 1 until 32) {
-            when (wport.valid && wport.bits.addr === phyIdx(w).asUInt) {
+            when (wport.valid && !refillPending(w) && wport.bits.addr === phyIdx(w).asUInt) {
                 logicRegs(w) := wport.bits.data
                 phyIdx(w) := -1.S
             }
@@ -82,8 +70,13 @@ class LatestLogicRFWithRecovery (
 
     br_mask.map(u => u := GetNewBrMask(io.brupdate, u))
 
-    io.update_req.map(_.valid := false.B)
-    io.update_req.map(_.bits := DontCare)
+    val refill = io.refill_resp.bits
+    when (io.refill_resp.valid && refillPending(refill.req.lreg) &&
+          refill.req.addr === phyIdx(refill.req.lreg).asUInt) {
+        logicRegs(refill.req.lreg) := refill.data
+        phyIdx(refill.req.lreg) := -1.S
+        refillPending(refill.req.lreg) := false.B
+    }
 
     for (w <- 0 until plWidth) {
 
@@ -92,7 +85,6 @@ class LatestLogicRFWithRecovery (
         dec_rs1(w) := Mux(dec_fire(w), dec_uops(w).lrs1, dec_rs1(w))
         dec_rs2(w) := Mux(dec_fire(w), dec_uops(w).lrs2, dec_rs2(w))
         dec_dst(w) := Mux(dec_fire(w), dec_uops(w).ldst, dec_dst(w))
-        dec_is_br(w) := Mux(dec_fire(w), dec_uops(w).is_br, dec_is_br(w))
 
         when (dec_fire(w)) {
             dec_vld(w) := dec_uops(w).ldst =/= 0.U && dec_uops(w).dst_rtype === RT_FIX // true.B
@@ -100,26 +92,19 @@ class LatestLogicRFWithRecovery (
             dec_vld(w) := false.B
         }
 
-        // 需要使用的一个源操作数，现在没有数据（!=-1），且之后不会被写回（!=pregIdx）
-        // 源操作数一定已就绪，从物理寄存器堆中可以得到
-        // when (dis_fire(w) && dec_is_br(w)) {
-        //     when (phyIdx(dec_rs1(w)) === -2.S && (0 until w).foldLeft(true.B)((u, v) =>
-        //         (dec_dst(v) =/= dec_rs1(w) || !dec_vld(v)) && u)) {
-        //         phyIdx(dec_rs1(w)) := dis_uops(w).prs1.asSInt
-        //         io.update_req(w * 2).valid := true.B
-        //         io.update_req(w * 2).bits := dis_uops(w).prs1
-        //     }
-        //     when (phyIdx(dec_rs2(w)) === -2.S && (0 until w).foldLeft(true.B)((u, v) =>
-        //         (dec_dst(v) =/= dec_rs2(w) || !dec_vld(v)) && u)) {
-        //         phyIdx(dec_rs2(w)) := dis_uops(w).prs2.asSInt
-        //         io.update_req(w * 2 + 1).valid := true.B
-        //         io.update_req(w * 2 + 1).bits := dis_uops(w).prs2
-        //     }
-        // }
+        // A later destination rename in this dispatch group supersedes an older refill.
+        for (req <- io.refill_reqs.slice(w * 2, w * 2 + 2)) {
+            when (req.valid) {
+                phyIdx(req.bits.lreg) := req.bits.addr.pad(pregSz).asSInt
+                refillPending(req.bits.lreg) := true.B
+                br_mask(req.bits.lreg) := GetNewBrMask(io.brupdate, req.bits.br_mask)
+            }
+        }
 
         // 使用最新重命名结果更新物理寄存器号
         when (dis_fire(w) && dis_uops(w).dst_rtype === RT_FIX && dis_uops(w).ldst =/= 0.U) {
             phyIdx(dis_uops(w).ldst) := dis_uops(w).pdst.asUInt.pad(pregSz).asSInt
+            refillPending(dis_uops(w).ldst) := false.B
             br_mask(dis_uops(w).ldst) := dis_uops(w).br_mask
         }
     }
@@ -131,9 +116,9 @@ class LatestLogicRFWithRecovery (
             !(dec_dst(v) === dec_rs1(w) && dec_vld(v)) && u)
         io.rs2_valid(w) := (0 until w).foldLeft(phyIdx(dec_rs2(w)) === -1.S) ((u, v) =>
             !(dec_dst(v) === dec_rs2(w) && dec_vld(v)) && u)
-        io.rs1_readable(w) := ! (0 until w).foldLeft(phyIdx(dec_rs1(w)) === -2.S) ((u, v) =>
+        io.rs1_readable(w) := ! (0 until w).foldLeft(phyIdx(dec_rs1(w)) === -2.S || refillPending(dec_rs1(w))) ((u, v) =>
             !(dec_dst(v) === dec_rs1(w) && dec_vld(v)) && u)
-        io.rs2_readable(w) := ! (0 until w).foldLeft(phyIdx(dec_rs2(w)) === -2.S) ((u, v) =>
+        io.rs2_readable(w) := ! (0 until w).foldLeft(phyIdx(dec_rs2(w)) === -2.S || refillPending(dec_rs2(w))) ((u, v) =>
             !(dec_dst(v) === dec_rs2(w) && dec_vld(v)) && u)
     }
 
@@ -145,12 +130,14 @@ class LatestLogicRFWithRecovery (
     for (w <- 1 until 32) {
         when(IsKilledByBranch(io.brupdate, br_mask(w))) {
             phyIdx(w) := -2.S
+            refillPending(w) := false.B
         }
     }
 
     when (io.kill) {
         for (w <- 1 until 32) {
             phyIdx(w) := -2.S
+            refillPending(w) := false.B
         }
         for (w <- 0 until plWidth) {
             dec_vld(w) := false.B

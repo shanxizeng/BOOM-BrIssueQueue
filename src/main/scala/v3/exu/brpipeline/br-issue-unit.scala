@@ -9,7 +9,7 @@ import boom.v3.common._
 
 object BrIssueUnit {
     def usesSlot(uop: MicroOp): Bool =
-        uop.is_br && uop.allocate_brtag && uop.rs1_readable && uop.rs2_readable
+        uop.is_br && uop.allocate_brtag
 }
 
 class BrIssueUnit (
@@ -23,14 +23,20 @@ class BrIssueUnit (
     val io = IO(new Bundle{
         val dis_uops = Input(Vec(dispatchWidth, new MicroOp()))
         val dis_fire = Input(Vec(dispatchWidth, Bool()))
+        val read_pending = Input(Vec(dispatchWidth, UInt(2.W)))
+        val refill_resp = Flipped(Valid(new BrReadResponse))
 
         val brupdate = Input(new BrUpdateInfo())
         val write_ports = Flipped(Vec(numWritePorts, Valid(new RegisterFileWritePort(maxPregSz, xLen))))
         val kill = Input(Bool())
         val brinfo = Output(Vec(numIssueSlots, new BrResolutionInfo()))
+        val waiting_for_refill = Output(Bool())
+        val waiting_for_writeback = Output(Bool())
     })
 
     val slots = Seq.fill(numIssueSlots)(Module(new BrIssueSlot(numWritePorts)))
+    io.waiting_for_refill := slots.map(_.io.waiting_for_refill).reduce(_ || _)
+    io.waiting_for_writeback := slots.map(_.io.waiting_for_writeback).reduce(_ || _)
     val enqueue = io.dis_uops.zip(io.dis_fire).map { case (uop, fire) =>
         fire && BrIssueUnit.usesSlot(uop)
     }
@@ -48,6 +54,10 @@ class BrIssueUnit (
         }
         slot.in_uop.valid := writes.reduce(_ || _)
         slot.in_uop.bits := Mux1H(writes, io.dis_uops)
+        slot.in_read_pending := Mux1H(writes, io.read_pending)
+        slot.refill.valid := io.refill_resp.valid && io.refill_resp.bits.req.br_tag === tag.U
+        slot.refill.bits.addr := io.refill_resp.bits.req.addr
+        slot.refill.bits.data := io.refill_resp.bits.data
         assert(PopCount(writes) <= 1.U, "Multiple BIQ enqueues share a branch tag")
         when(slot.in_uop.valid) {
             assert(!slot.valid, "BIQ enqueue reuses an occupied branch tag")

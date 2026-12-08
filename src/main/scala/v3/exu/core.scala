@@ -111,7 +111,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val mem_iss_unit     = Module(new IssueUnitCollapsing(memIssueParam, numIntIssueWakeupPorts))
   mem_iss_unit.suggestName("mem_issue_unit")
   // val int_iss_unit     = Module(new IssueUnitStatic_NOHP(intIssueParam, numIntIssueWakeupPorts))
-  // val int_iss_unit     = Module(new IssueUnitCollapsing_HP(intIssueParam, numIntIssueWakeupPorts))
   val int_iss_unit     = Module(new IssueUnitCollapsing(intIssueParam, numIntIssueWakeupPorts))
   int_iss_unit.suggestName("int_issue_unit")
 
@@ -160,20 +159,18 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
   val latestLogicRF = Module(new LatestLogicRFWithRecovery(
                         coreWidth,
-                        numIrfWritePorts + exe_units.count(_.bypassable) + 1
+                        numIrfWritePorts + exe_units.count(_.bypassable)
                       ))
 
   val br_iss_unit = Module(new BrIssueUnit(
                       maxBrCount,
-                      numIrfWritePorts + exe_units.count(_.bypassable) + 1,
+                      numIrfWritePorts + exe_units.count(_.bypassable),
                       coreWidth
                     ))
 
-  val br_read_buffer = Module(new BrReadBuffer(
-                      coreWidth * 2,
-                      1,
-                      16
-                    ))
+  val br_read_buffer = Module(new BrReadBuffer(coreWidth * 2, 16))
+  val br_read_busy = Module(new RenameBusyTable(
+    coreWidth, numIntPhysRegs, numIrfWritePorts, bypass = false, float = false))
 
   //***********************************
   // Pipeline State Registers and Wires
@@ -500,6 +497,11 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   }
 
   //connect signal to counters
+  val br_read_sources = Wire(Vec(coreWidth, UInt(2.W)))
+  val br_read_resp = Wire(Valid(new BrReadResponse))
+  val br_read_blocked_dispatch = Wire(Vec(coreWidth, Bool()))
+  val branch_mispredict_redirect = WireDefault(false.B)
+
   for (w <- 0 until subECounterNum*16) {
     event_counters.io.event_signals(w) := 0.U
   }
@@ -616,6 +618,22 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(92) := fp_pipeline.io.ready_pop === 16.U
 
     // Events 93–95 are reserved for the former BIQ free-slot backpressure.
+    event_counters.io.event_signals(96) := PopCount(dis_uops.zip(dis_fire).map { case (uop, fire) =>
+      fire && BrIssueUnit.usesSlot(uop) && !(uop.rs1_readable && uop.rs2_readable)
+    })
+    event_counters.io.event_signals(97) := PopCount(br_read_sources.zip(dis_fire).map { case (sources, fire) =>
+      fire && sources.orR
+    })
+    event_counters.io.event_signals(98) := PopCount(br_read_buffer.io.enq.map(_.valid))
+    event_counters.io.event_signals(99) := br_read_resp.valid
+    event_counters.io.event_signals(100) := PopCount(br_read_blocked_dispatch)
+    event_counters.io.event_signals(101) := br_read_blocked_dispatch.asUInt.orR
+    event_counters.io.event_signals(102) := br_iss_unit.io.waiting_for_refill
+    event_counters.io.event_signals(103) := br_read_buffer.io.deq.valid && !br_read_buffer.io.deq.ready
+    event_counters.io.event_signals(104) := br_read_blocked_dispatch.asUInt.orR && !dis_fire.asUInt.orR
+    event_counters.io.event_signals(105) := branch_mispredict_redirect
+    event_counters.io.event_signals(106) := br_read_buffer.io.deq.fire
+    event_counters.io.event_signals(107) := br_iss_unit.io.waiting_for_writeback
   }
 
   //-------------------------------------------------------------
@@ -696,6 +714,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     }
     io.ifu.redirect_ftq_idx := RegNext(rob.io.flush.bits.ftq_idx)
   } .elsewhen (brupdate.b2.mispredict && !RegNext(rob.io.flush.valid)) {
+    branch_mispredict_redirect := true.B
     val block_pc = AlignPCToBoundary(io.ifu.get_pc(1).pc, icBlockBytes)
     val uop_maybe_pc = block_pc | brupdate.b2.uop.pc_lob
     val npc = uop_maybe_pc + Mux(brupdate.b2.uop.is_rvc || brupdate.b2.uop.edge_inst, 2.U, 4.U)
@@ -910,16 +929,18 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   latestLogicRF.io.dec_uops := dec_uops
   latestLogicRF.io.dec_fire := dec_fire
 
+  val br_pipeline_kill = RegNext(rob.io.flush.valid, false.B)
   if (lrf_brmask) {
-    latestLogicRF.io.kill := RegNext(rob.io.flush.valid)
+    latestLogicRF.io.kill := br_pipeline_kill
     latestLogicRF.io.brupdate := brupdate
   }
   else {
     latestLogicRF.io.kill := io.ifu.redirect_flush
   }
 
-  br_iss_unit.io.kill := RegNext(rob.io.flush.valid)
-  br_read_buffer.io.kill := RegNext(rob.io.flush.valid)
+  br_iss_unit.io.kill := br_pipeline_kill
+  br_read_buffer.io.kill := br_pipeline_kill
+  br_read_buffer.io.brupdate := brupdate
 
   // Inputs
   for (rename <- rename_stages) {
@@ -1001,13 +1022,49 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val dis_rocc_alloc_stall = (dis_uops.map(_.uopc === uopROCC) zip block_rocc) map {case (p,r) =>
                                if (usingRoCC) p && r else false.B}
 
-  val dis_hazards = (0 until coreWidth).map(w =>
+  // The rename busy table also clears on fast wakeup. A PRF read requires actual writeback.
+  br_read_busy.io.ren_uops := dis_uops
+  for (w <- 0 until coreWidth) {
+    br_read_busy.io.rebusy_reqs(w) := dis_fire(w) &&
+      dis_uops(w).ldst_val && dis_uops(w).dst_rtype === RT_FIX && dis_uops(w).pdst =/= 0.U
+  }
+  for ((port, index) <- iregfile.io.write_ports.zipWithIndex) {
+    br_read_busy.io.wb_pdsts(index) := port.bits.addr
+    br_read_busy.io.wb_valids(index) := port.valid
+  }
+
+  val br_read_demand = Wire(Vec(coreWidth, Vec(2, Bool())))
+  for (w <- 0 until coreWidth) {
+    val uop = dis_uops(w)
+    val busy = br_read_busy.io.busy_resps(w)
+    val inBiq = BrIssueUnit.usesSlot(uop)
+    val readRs1 = inBiq && !uop.rs1_readable && !busy.prs1_busy && uop.prs1 =/= 0.U
+    val readRs2 = inBiq && !uop.rs2_readable && !busy.prs2_busy && uop.prs2 =/= 0.U
+    br_read_sources(w) := Cat(readRs2, readRs1)
+
+    val sources = Seq((readRs1, uop.prs1, uop.lrs1),
+      (readRs2 && !(readRs1 && uop.prs1 === uop.prs2), uop.prs2, uop.lrs2))
+    for (((needsRead, preg, lreg), src) <- sources.zipWithIndex) {
+      val req = br_read_buffer.io.enq(2 * w + src)
+      br_read_demand(w)(src) := dis_valids(w) && needsRead
+      req.valid := dis_fire(w) && needsRead
+      req.bits.addr := preg
+      req.bits.lreg := lreg
+      req.bits.br_tag := uop.br_tag
+      req.bits.br_mask := uop.br_mask
+      latestLogicRF.io.refill_reqs(2 * w + src) := req
+    }
+  }
+
+  val br_read_stalls = (0 until coreWidth).map(w =>
+    PopCount(br_read_demand.take(w + 1).flatten) > br_read_buffer.io.free)
+
+  val dis_hazards_without_br_read = (0 until coreWidth).map(w =>
                       dis_valids(w) &&
                       (  !rob.io.ready
                       || ren_stalls(w)
                       || io.lsu.ldq_full(w) && dis_uops(w).uses_ldq
                       || io.lsu.stq_full(w) && dis_uops(w).uses_stq
-                      || !(br_read_buffer.io.enq(2 * w).ready && br_read_buffer.io.enq(2 * w + 1).ready)
                       || !dispatcher.io.ren_uops(w).ready
                       || wait_for_empty_pipeline(w)
                       || wait_for_rocc(w)
@@ -1016,12 +1073,21 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                       || brupdate.b1.mispredict_mask =/= 0.U
                       || brupdate.b2.mispredict
                       || io.ifu.redirect_flush))
+  val dis_hazards = dis_hazards_without_br_read.zipWithIndex.map { case (hazard, w) =>
+    hazard || (dis_valids(w) && br_read_stalls(w))
+  }
 
   io.lsu.fence_dmem := (dis_valids zip wait_for_empty_pipeline).map {case (v,w) => v && w} .reduce(_||_)
 
   val dis_stalls = dis_hazards.scanLeft(false.B) ((s,h) => s || h).takeRight(coreWidth)
   dis_fire := dis_valids zip dis_stalls map {case (v,s) => v && !s}
   dis_ready := !dis_stalls.last
+
+  // Apply the same in-order rule with only the read-buffer capacity check removed.
+  val dis_stalls_without_br_read = dis_hazards_without_br_read.scanLeft(false.B)(_ || _).tail
+  for (w <- 0 until coreWidth) {
+    br_read_blocked_dispatch(w) := dis_valids(w) && !dis_stalls_without_br_read(w) && !dis_fire(w)
+  }
 
   // DEBUG: print dispatch hazard reasons
   if (DEBUG_DEC_DIS) {
@@ -1031,6 +1097,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         when (ren_stalls(w))                  { printf("[dis%x] " + "ren_stalls\n",          dis_uops(w).debug_pc) }
         when (io.lsu.ldq_full(w) && dis_uops(w).uses_ldq) { printf("[dis%x] " + "ldq_full\n", dis_uops(w).debug_pc) }
         when (io.lsu.stq_full(w) && dis_uops(w).uses_stq) { printf("[dis%x] " + "stq_full\n", dis_uops(w).debug_pc) }
+        when (br_read_stalls(w))             { printf("[dis%x] " + "br_read_buffer_full\n", dis_uops(w).debug_pc) }
         when (!dispatcher.io.ren_uops(w).ready) { printf("[dis%x] " + "!dispatcher_ready\n",dis_uops(w).debug_pc) }
         when (wait_for_empty_pipeline(w))     { printf("[dis%x] " + "wait_empty_pipeline\n", dis_uops(w).debug_pc) }
         when (brupdate.b1.mispredict_mask =/= 0.U) { printf("[dis%x] " + "b1.mispredict\n", dis_uops(w).debug_pc) }
@@ -1081,16 +1148,17 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   latestLogicRF.io.dis_fire := dis_fire
 
   for (w <- 0 until coreWidth) {
-    dis_uops(w).rs1_valid := latestLogicRF.io.rs1_valid(w)
-    dis_uops(w).rs1_data  := latestLogicRF.io.rs1_data (w)
-    dis_uops(w).rs2_valid := latestLogicRF.io.rs2_valid(w)
-    dis_uops(w).rs2_data  := latestLogicRF.io.rs2_data (w)
+    dis_uops(w).rs1_valid := dis_uops(w).prs1 === 0.U || latestLogicRF.io.rs1_valid(w)
+    dis_uops(w).rs1_data  := Mux(dis_uops(w).prs1 === 0.U, 0.U, latestLogicRF.io.rs1_data(w))
+    dis_uops(w).rs2_valid := dis_uops(w).prs2 === 0.U || latestLogicRF.io.rs2_valid(w)
+    dis_uops(w).rs2_data  := Mux(dis_uops(w).prs2 === 0.U, 0.U, latestLogicRF.io.rs2_data(w))
     dis_uops(w).rs1_readable := latestLogicRF.io.rs1_readable(w)
     dis_uops(w).rs2_readable := latestLogicRF.io.rs2_readable(w)
   }
 
   br_iss_unit.io.dis_fire := dis_fire
   br_iss_unit.io.dis_uops := dis_uops
+  br_iss_unit.io.read_pending := br_read_sources
   br_iss_unit.io.brupdate := brupdate
   for (w <- 0 until coreWidth) {
     when(dis_fire(w) && BrIssueUnit.usesSlot(dis_uops(w))) {
@@ -1098,8 +1166,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         "BIQ enqueue requires a live branch tag")
     }
   }
-
-  br_read_buffer.io.enq <> latestLogicRF.io.update_req
 
   //-------------------------------------------------------------
   // RoCC allocation logic
@@ -1326,11 +1392,10 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     iregister_read.io.prf_read_ports <> pregfile.io.read_ports
   }
 
-  br_read_buffer.io.deq(0).ready := false.B
-  // when (iregister_read.io.rf_read_ports(1).addr === 0.U || iss_valids(0)) {
-  when (iss_uops(0).lrs2_rtype === RT_X || !iss_valids(0)) {
-    iregfile.io.read_ports(1).addr := br_read_buffer.io.deq(0).bits
-    br_read_buffer.io.deq(0).ready := true.B
+  val br_read = br_read_buffer.io.deq
+  br_read.ready := iss_uops(0).lrs2_rtype === RT_X || !iss_valids(0)
+  when (br_read.fire) {
+    iregfile.io.read_ports(1).addr := br_read.bits.addr
   }
 
   for (w <- 0 until exe_units.numIrfReaders) {
@@ -1636,12 +1701,13 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     }
   }
   
-  val br_read_port = Wire(Valid(new RegisterFileWritePort(ipregSz, xLen)))
-  br_read_port.valid     := RegNext(br_read_buffer.io.deq(0).valid)
-  br_read_port.bits.addr := RegNext(br_read_buffer.io.deq(0).bits)
-  br_read_port.bits.data := iregfile.io.read_ports(1).data
-  latestLogicRF.io.write_ports(w_cnt) := br_read_port
-  br_iss_unit.io.write_ports(w_cnt) := br_read_port
+  val br_read_req = RegEnable(br_read.bits, br_read.fire)
+  br_read_resp.valid := RegNext(br_read.fire, false.B) &&
+    !br_pipeline_kill && !IsKilledByBranch(brupdate, br_read_req.br_mask)
+  br_read_resp.bits.req := br_read_req
+  br_read_resp.bits.data := iregfile.io.read_ports(1).data
+  latestLogicRF.io.refill_resp := br_read_resp
+  br_iss_unit.io.refill_resp := br_read_resp
 
   if (enableSFBOpt) {
     pregfile.io.write_ports(0).valid     := jmp_unit.io.iresp.valid && jmp_unit.io.iresp.bits.uop.is_sfb_br
