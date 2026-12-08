@@ -255,26 +255,58 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   b1.resolve_mask := brinfos.map(x => x.valid << x.uop.br_tag).reduce(_|_)
   b1.mispredict_mask := brinfos.map(x => (x.valid && x.mispredict) << x.uop.br_tag).reduce(_|_)
 
-  // Find the oldest mispredict and use it to update indices
-  var mispredict_val = false.B
-  var oldest_mispredict = brinfos(0)
-  for (b <- brinfos) {
-    val use_this_mispredict = !mispredict_val ||
-    b.valid && b.mispredict && IsOlder(b.uop.rob_idx, oldest_mispredict.uop.rob_idx, rob.io.rob_head_idx)
-
-    mispredict_val = mispredict_val || (b.valid && b.mispredict)
-    oldest_mispredict = Mux(use_this_mispredict, b, oldest_mispredict)
+  // Find the oldest mispredict via a balanced tree with narrow payload
+  // (pre-computed relative age + ftq_idx + winner index) to shorten the
+  // rob_head_idx -> oldest_mispredict -> FTQ critical path.
+  class MispredictNode extends Bundle {
+    val valid   = Bool()
+    val age     = UInt(robAddrSz.W)
+    val ftq_idx = UInt(log2Ceil(ftqSz).W)
+    val idx     = UInt((1 max log2Ceil(brinfos.length)).W)
   }
 
-  b2.mispredict  := mispredict_val
-  b2.cfi_type    := oldest_mispredict.cfi_type
-  b2.taken       := oldest_mispredict.taken
-  b2.pc_sel      := oldest_mispredict.pc_sel
-  b2.uop         := UpdateBrMask(brupdate, oldest_mispredict.uop)
-  b2.jalr_target := RegNext(jmp_unit.io.brinfo.jalr_target)
+  val mispredict_leaves = brinfos.zipWithIndex.map { case (b, i) =>
+    val node = Wire(new MispredictNode)
+    node.valid   := b.valid && b.mispredict
+    node.age     := b.uop.rob_idx - rob.io.rob_head_idx
+    node.ftq_idx := b.uop.ftq_idx
+    node.idx     := i.U
+    node
+  }
+
+  def reduceOldestMispredict(nodes: Seq[MispredictNode]): MispredictNode = {
+    var level = nodes
+    while (level.length > 1) {
+      level = level.grouped(2).map {
+        case Seq(l, r) =>
+          val pickRight = r.valid && (!l.valid || (r.age < l.age))
+          Mux(pickRight, r, l)
+        case Seq(only) =>
+          only
+      }.toSeq
+    }
+    level.head
+  }
+
+  val oldest_mispredict_node = reduceOldestMispredict(mispredict_leaves)
+  val mispredict_val = oldest_mispredict_node.valid
+  val oldest_mispredict = brinfos(oldest_mispredict_node.idx)
+
+  for (b <- brinfos) {
+    assert(!(mispredict_val && b.valid && b.mispredict &&
+      IsOlder(b.uop.rob_idx, oldest_mispredict.uop.rob_idx, rob.io.rob_head_idx)),
+      "[core] Balanced mispredict tree did not select the oldest mispredict.")
+  }
+
+  b2.mispredict    := mispredict_val
+  b2.cfi_type      := oldest_mispredict.cfi_type
+  b2.taken         := oldest_mispredict.taken
+  b2.pc_sel        := oldest_mispredict.pc_sel
+  b2.uop           := UpdateBrMask(brupdate, oldest_mispredict.uop)
+  b2.jalr_target   := RegNext(jmp_unit.io.brinfo.jalr_target)
   b2.target_offset := oldest_mispredict.target_offset
 
-  val oldest_mispredict_ftq_idx = oldest_mispredict.uop.ftq_idx
+  val oldest_mispredict_ftq_idx = oldest_mispredict_node.ftq_idx
 
 
   assert (!((brupdate.b1.mispredict_mask =/= 0.U || brupdate.b2.mispredict)
