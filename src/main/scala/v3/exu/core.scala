@@ -501,6 +501,29 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val br_read_resp = Wire(Valid(new BrReadResponse))
   val br_read_blocked_dispatch = Wire(Vec(coreWidth, Bool()))
   val branch_mispredict_redirect = WireDefault(false.B)
+  val dec_branch_mask_stall = WireDefault(false.B)
+
+  // Pipeline stall and memory-subsystem diagnostic signals (registered 1 cycle for timing).
+  val diag_fetch_empty     = RegNext(!io.ifu.fetchpacket.valid && dis_ready, false.B)
+  val diag_icache_miss     = RegNext(io.ifu.perf.acquire, false.B)
+  val diag_itlb_miss       = RegNext(io.ifu.perf.tlbMiss, false.B)
+  val diag_dcache_miss     = RegNext(io.lsu.perf.acquire, false.B)
+  val diag_dtlb_miss       = RegNext(io.lsu.perf.tlbMiss, false.B)
+  val diag_l2tlb_miss      = RegNext(io.ptw.perf.l2miss, false.B)
+  val diag_ld_miss         = RegNext(io.lsu.ld_miss, false.B)
+  val diag_dis_zero_fire   = RegNext(!dis_fire.asUInt.orR, false.B)
+  val diag_dis_no_valid    = RegNext(!dis_valids.asUInt.orR, false.B)
+  val diag_dec_brmask_full = RegNext(dec_branch_mask_stall, false.B)
+  val diag_dis_rob_full    = RegNext(dis_valids.asUInt.orR && !rob.io.ready, false.B)
+  val diag_dis_ren_stall   = RegNext(dis_valids.zip(ren_stalls).map { case (v, s) => v && s }.reduce(_ || _), false.B)
+  val diag_dis_ldq_full    = RegNext(dis_valids.zip(dis_uops).zip(io.lsu.ldq_full).map { case ((v, u), f) => v && u.uses_ldq && f }.reduce(_ || _), false.B)
+  val diag_dis_stq_full    = RegNext(dis_valids.zip(dis_uops).zip(io.lsu.stq_full).map { case ((v, u), f) => v && u.uses_stq && f }.reduce(_ || _), false.B)
+  val diag_dis_mem_iq_full = RegNext(dis_valids.zip(mem_iss_unit.io.dis_uops).map { case (v, d) => v && !d.ready }.reduce(_ || _), false.B)
+  val diag_dis_int_iq_full = RegNext(dis_valids.zip(int_iss_unit.io.dis_uops).map { case (v, d) => v && !d.ready }.reduce(_ || _), false.B)
+  val diag_rob_flush       = RegNext(rob.io.flush.valid, false.B)
+  val diag_mem_iss_fire    = RegNext(mem_iss_unit.io.iss_valids(0), false.B)
+  val diag_int_iss0_fire   = RegNext(int_iss_unit.io.iss_valids(0), false.B)
+  val diag_int_iss1_fire   = RegNext(if (int_iss_unit.issueWidth > 1) int_iss_unit.io.iss_valids(1) else false.B, false.B)
 
   for (w <- 0 until subECounterNum*16) {
     event_counters.io.event_signals(w) := 0.U
@@ -510,6 +533,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals( 0) := 1.U  //cycles
     event_counters.io.event_signals( 1) := RegNext(PopCount(rob.io.commit.arch_valids.asUInt)) // commit inst
 
+    /* Disabled to save FPGA LUT/FF/Slice utilization (tied to 0.U by default above)
     event_counters.io.event_signals( 2) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 2.U && !u.frs3_en}) // rs1 rs2 busy, no rs3
     event_counters.io.event_signals( 3) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 1.U && !u.frs3_en}) // rs1 or rs2 busy, no rs3
     event_counters.io.event_signals( 4) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 0.U && !u.frs3_en}) // rs1 rs2 ready, no rs3
@@ -520,7 +544,10 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     // Branch
     event_counters.io.event_signals( 8) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.is_br && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 2.U && !u.frs3_en}) // rs1 rs2 busy, no rs3
     event_counters.io.event_signals( 9) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.is_br && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 1.U && !u.frs3_en}) // rs1 or rs2 busy, no rs3
+    */
+    // Branch (kept for compatibility with existing FPGA scripts)
     event_counters.io.event_signals(10) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.is_br && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 0.U && !u.frs3_en}) // rs1 rs2 ready, no rs3
+    /* Disabled to save FPGA LUT/FF/Slice utilization (tied to 0.U by default above)
     // JMP
     event_counters.io.event_signals(11) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.fu_code === FU_JMP && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 2.U && !u.frs3_en}) // rs1 rs2 busy, no rs3
     event_counters.io.event_signals(12) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.fu_code === FU_JMP && PopCount(Seq(u.prs1_busy, u.prs2_busy)) === 1.U && !u.frs3_en}) // rs1 or rs2 busy, no rs3
@@ -616,6 +643,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(90) := fp_pipeline.io.ready_pop === 14.U
     event_counters.io.event_signals(91) := fp_pipeline.io.ready_pop === 15.U
     event_counters.io.event_signals(92) := fp_pipeline.io.ready_pop === 16.U
+    */
 
     // Events 93–95 are reserved for the former BIQ free-slot backpressure.
     event_counters.io.event_signals(96) := PopCount(dis_uops.zip(dis_fire).map { case (uop, fire) =>
@@ -634,6 +662,28 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(105) := branch_mispredict_redirect
     event_counters.io.event_signals(106) := br_read_buffer.io.deq.fire
     event_counters.io.event_signals(107) := br_iss_unit.io.waiting_for_writeback
+
+    // Pipeline stall, memory-subsystem, and issue-port diagnostic counters (events 108–127).
+    event_counters.io.event_signals(108) := diag_fetch_empty
+    event_counters.io.event_signals(109) := diag_icache_miss
+    event_counters.io.event_signals(110) := diag_itlb_miss
+    event_counters.io.event_signals(111) := diag_dcache_miss
+    event_counters.io.event_signals(112) := diag_dtlb_miss
+    event_counters.io.event_signals(113) := diag_l2tlb_miss
+    event_counters.io.event_signals(114) := diag_ld_miss
+    event_counters.io.event_signals(115) := diag_dis_zero_fire
+    event_counters.io.event_signals(116) := diag_dis_no_valid
+    event_counters.io.event_signals(117) := diag_dec_brmask_full
+    event_counters.io.event_signals(118) := diag_dis_rob_full
+    event_counters.io.event_signals(119) := diag_dis_ren_stall
+    event_counters.io.event_signals(120) := diag_dis_ldq_full
+    event_counters.io.event_signals(121) := diag_dis_stq_full
+    event_counters.io.event_signals(122) := diag_dis_mem_iq_full
+    event_counters.io.event_signals(123) := diag_dis_int_iq_full
+    event_counters.io.event_signals(124) := diag_rob_flush
+    event_counters.io.event_signals(125) := diag_mem_iss_fire
+    event_counters.io.event_signals(126) := diag_int_iss0_fire
+    event_counters.io.event_signals(127) := diag_int_iss1_fire
   }
 
   //-------------------------------------------------------------
@@ -919,6 +969,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   }
 
   branch_mask_full := dec_brmask_logic.io.is_full
+  dec_branch_mask_stall := dec_valids.zip(branch_mask_full).map { case (v, f) => v && f }.reduce(_ || _) && dis_ready
 
   //-------------------------------------------------------------
   //-------------------------------------------------------------
