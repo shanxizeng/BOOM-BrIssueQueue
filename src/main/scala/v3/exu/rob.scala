@@ -74,6 +74,9 @@ class RobIo(
   // Port for unmarking loads/stores as speculation hazards..
   val lsu_clr_unsafe   = Input(Vec(memWidth, Valid(UInt(robAddrSz.W))))
 
+  // Dedicated 1-bit-per-tag BIQ branch completion mask.
+  val biq_complete_mask = Input(UInt(maxBrCount.W))
+
 
   // Track side-effects for debug purposes.
   // Also need to know when loads write back, whereas we don't need loads to unbusy.
@@ -303,6 +306,7 @@ class Rob(
   val rob_debug_inst_rdata = rob_debug_inst_mem.read(rob_head, will_commit.reduce(_||_))
 
   val rob_fflags    = Seq.fill(coreWidth)(Reg(Vec(numRobRows, UInt(freechips.rocketchip.tile.FPConstants.FLAGS_SZ.W))))
+  val biq_pending_hits = Seq.fill(maxBrCount)(scala.collection.mutable.ArrayBuffer[Bool]())
 
   for (w <- 0 until coreWidth) {
     def MatchBank(bank_idx: UInt): Bool = (bank_idx === w.U)
@@ -311,6 +315,8 @@ class Rob(
     val rob_val       = RegInit(VecInit(Seq.fill(numRobRows){false.B}))
     val rob_bsy       = Reg(Vec(numRobRows, Bool()))
     val rob_unsafe    = Reg(Vec(numRobRows, Bool()))
+    val rob_is_biq    = Reg(Vec(numRobRows, Bool()))
+    val rob_br_tag    = Reg(Vec(numRobRows, UInt(brTagSz.W)))
     val rob_uop       = Reg(Vec(numRobRows, new MicroOp()))
     val rob_exception = Reg(Vec(numRobRows, Bool()))
     val rob_predicated = Reg(Vec(numRobRows, Bool())) // Was this instruction predicated out?
@@ -328,6 +334,8 @@ class Rob(
       rob_bsy(rob_tail)       := !(io.enq_uops(w).is_fence ||
                                    io.enq_uops(w).is_fencei)
       rob_unsafe(rob_tail)    := io.enq_uops(w).unsafe
+      rob_is_biq(rob_tail)    := BrIssueUnit.usesSlot(io.enq_uops(w))
+      rob_br_tag(rob_tail)    := io.enq_uops(w).br_tag
       rob_uop(rob_tail)       := io.enq_uops(w)
       rob_exception(rob_tail) := io.enq_uops(w).exception
       rob_predicated(rob_tail)   := false.B
@@ -373,6 +381,19 @@ class Rob(
       when (clr.valid && MatchBank(GetBankIdx(clr.bits))) {
         val cidx = GetRowIdx(clr.bits)
         rob_unsafe(cidx) := false.B
+      }
+    }
+
+    // BIQ branches complete via a dedicated 1-bit-per-tag mask instead of generic wb_resps ports.
+    for (i <- 0 until numRobRows) {
+      val biq_pending = rob_val(i) && rob_is_biq(i) && rob_bsy(i)
+      when (biq_pending && io.biq_complete_mask(rob_br_tag(i))) {
+        rob_bsy(i)    := false.B
+        rob_unsafe(i) := false.B
+        assert (!rob_predicated(i), "[rob] BIQ branch entry must not be predicated.")
+      }
+      for (tag <- 0 until maxBrCount) {
+        biq_pending_hits(tag) += (biq_pending && rob_br_tag(i) === tag.U)
       }
     }
 
@@ -531,6 +552,13 @@ class Rob(
     io.commit.debug_wdata(w) := rob_debug_wdata(rob_head)
 
   } //for (w <- 0 until coreWidth)
+
+  for (tag <- 0 until maxBrCount) {
+    when (io.biq_complete_mask(tag)) {
+      assert (PopCount(biq_pending_hits(tag).toSeq) === 1.U,
+        "[rob] BIQ completion mask bit (" + tag + ") did not match exactly one pending BIQ ROB entry.")
+    }
+  }
 
   // **************************************************************************
   // --------------------------------------------------------------------------

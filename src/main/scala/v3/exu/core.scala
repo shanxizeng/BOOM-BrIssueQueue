@@ -145,7 +145,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                            jmp_unit.numBypassStages,
                            xLen))
   val rob              = Module(new Rob(
-                           numIrfWritePorts + numFpWakeupPorts + maxBrCount,
+                           numIrfWritePorts + numFpWakeupPorts, // +memWidth for ll writebacks
                            numFpWakeupPorts))
   // Used to wakeup registers in rename and issue. ROB needs to listen to something else.
   val int_iss_wakeups  = Wire(Vec(numIntIssueWakeupPorts, Valid(new ExeUnitResp(xLen))))
@@ -1828,17 +1828,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   }
 
 
-  for (brinfo <- br_iss_unit.io.brinfo) {
-    val brwb = Wire(new ExeUnitResp(1))
-    brwb := DontCare
-    brwb.uop.rob_idx := brinfo.uop.rob_idx
-    brwb.predicated := false.B
-    rob.io.wb_resps(cnt).valid := RegNext(brinfo.valid)
-    rob.io.wb_resps(cnt).bits := RegNext(brwb)
-    rob.io.debug_wb_valids(cnt) := false.B
-    rob.io.debug_wb_wdata(cnt)  := DontCare
-    cnt += 1
-  }
+  rob.io.biq_complete_mask := VecInit(br_iss_unit.io.brinfo.map(b => RegNext(b.valid, false.B))).asUInt
 
   require (cnt == rob.numWakeupPorts)
   require (f_cnt == rob.numFpuPorts)
