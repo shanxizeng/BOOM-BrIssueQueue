@@ -42,6 +42,7 @@ abstract class Dispatcher(implicit p: Parameters) extends BoomModule
  */
 class BasicDispatcher(implicit p: Parameters) extends Dispatcher
 {
+  val dispatchToBIQ = IO(Input(Vec(coreWidth, Bool())))
   issueParams.map(ip=>require(ip.dispatchWidth == coreWidth))
 
   val ren_readys = io.dis_uops.map(d=>VecInit(d.map(_.ready)).asUInt).reduce(_&_)
@@ -57,7 +58,7 @@ class BasicDispatcher(implicit p: Parameters) extends Dispatcher
 
     val uop = io.ren_uops(w).bits
     dis(w).valid := io.ren_uops(w).valid && ((uop.iq_type & issueParam.iqType.U) =/= 0.U) &&
-      !BrIssueUnit.usesSlot(uop)
+      !dispatchToBIQ(w)
     dis(w).bits  := uop
   }
 }

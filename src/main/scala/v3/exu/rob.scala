@@ -49,6 +49,7 @@ class RobIo(
   // (Allocate, write instruction to ROB).
   val enq_valids       = Input(Vec(coreWidth, Bool()))
   val enq_uops         = Input(Vec(coreWidth, new MicroOp()))
+  val enq_to_biq       = Input(Vec(coreWidth, Bool()))
   val enq_partial_stall= Input(Bool()) // we're dispatching only a partial packet,
                                        // and stalling on the rest of it (don't
                                        // advance the tail ptr)
@@ -334,7 +335,7 @@ class Rob(
       rob_bsy(rob_tail)       := !(io.enq_uops(w).is_fence ||
                                    io.enq_uops(w).is_fencei)
       rob_unsafe(rob_tail)    := io.enq_uops(w).unsafe
-      rob_is_biq(rob_tail)    := BrIssueUnit.usesSlot(io.enq_uops(w))
+      rob_is_biq(rob_tail)    := io.enq_to_biq(w)
       rob_br_tag(rob_tail)    := io.enq_uops(w).br_tag
       rob_uop(rob_tail)       := io.enq_uops(w)
       rob_exception(rob_tail) := io.enq_uops(w).exception

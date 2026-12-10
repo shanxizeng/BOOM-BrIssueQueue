@@ -23,6 +23,7 @@ class BrIssueUnit (
     val io = IO(new Bundle{
         val dis_uops = Input(Vec(dispatchWidth, new MicroOp()))
         val dis_fire = Input(Vec(dispatchWidth, Bool()))
+        val dispatchToBIQ = Input(Vec(dispatchWidth, Bool()))
         val read_pending = Input(Vec(dispatchWidth, UInt(2.W)))
         val refill_resp = Flipped(Valid(new BrReadResponse))
 
@@ -37,8 +38,8 @@ class BrIssueUnit (
     val slots = Seq.fill(numIssueSlots)(Module(new BrIssueSlot(numWritePorts)))
     io.waiting_for_refill := slots.map(_.io.waiting_for_refill).reduce(_ || _)
     io.waiting_for_writeback := slots.map(_.io.waiting_for_writeback).reduce(_ || _)
-    val enqueue = io.dis_uops.zip(io.dis_fire).map { case (uop, fire) =>
-        fire && BrIssueUnit.usesSlot(uop)
+    val enqueue = io.dis_fire.zip(io.dispatchToBIQ).map { case (fire, toBIQ) =>
+        fire && toBIQ
     }
 
     for (lane <- 0 until dispatchWidth) {

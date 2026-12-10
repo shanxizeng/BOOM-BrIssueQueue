@@ -530,6 +530,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
   //connect signal to counters
   val br_read_sources = Wire(Vec(coreWidth, UInt(2.W)))
+  val dispatchToBIQ = Wire(Vec(coreWidth, Bool()))
   val br_read_resp = Wire(Valid(new BrReadResponse))
   val br_read_blocked_dispatch = Wire(Vec(coreWidth, Bool()))
   val branch_mispredict_redirect = WireDefault(false.B)
@@ -650,9 +651,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(92) := fp_pipeline.io.ready_pop === 16.U
 
     // Events 93–95 are reserved for the former BIQ free-slot backpressure.
-    event_counters.io.event_signals(96) := PopCount(dis_uops.zip(dis_fire).map { case (uop, fire) =>
-      fire && BrIssueUnit.usesSlot(uop) && !(uop.rs1_readable && uop.rs2_readable)
-    })
+    event_counters.io.event_signals(96) := PopCount((0 until coreWidth).map(w =>
+      dis_fire(w) && dispatchToBIQ(w) && !(dis_uops(w).rs1_readable && dis_uops(w).rs2_readable)))
     event_counters.io.event_signals(97) := PopCount(br_read_sources.zip(dis_fire).map { case (sources, fire) =>
       fire && sources.orR
     })
@@ -1069,10 +1069,22 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   for (w <- 0 until coreWidth) {
     val uop = dis_uops(w)
     val busy = br_read_busy.io.busy_resps(w)
-    val inBiq = BrIssueUnit.usesSlot(uop)
-    val readRs1 = inBiq && !uop.rs1_readable && !busy.prs1_busy && uop.prs1 =/= 0.U
-    val readRs2 = inBiq && !uop.rs2_readable && !busy.prs2_busy && uop.prs2 =/= 0.U
-    br_read_sources(w) := Cat(readRs2, readRs1)
+    val eligible = BrIssueUnit.usesSlot(uop)
+    val readRs1 = eligible && !uop.rs1_readable && !busy.prs1_busy && uop.prs1 =/= 0.U
+    val readRs2 = eligible && !uop.rs2_readable && !busy.prs2_busy && uop.prs2 =/= 0.U
+    val earlierProducer = (0 until w).map { older =>
+      val producer = dis_uops(older)
+      dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
+        producer.pdst =/= 0.U && (producer.pdst === uop.prs1 || producer.pdst === uop.prs2)
+    }.foldLeft(false.B)(_ || _)
+    val bothWritten = (uop.prs1 === 0.U || !busy.prs1_busy) &&
+      (uop.prs2 === 0.U || !busy.prs2_busy) && !earlierProducer
+    val routeViaIntIQ = (readRs1 || readRs2) && bothWritten
+    dispatchToBIQ(w) := eligible && !routeViaIntIQ
+    when (dis_fire(w) && eligible) {
+      assert(dispatchToBIQ(w) =/= routeViaIntIQ, "Branch must have exactly one execution path")
+    }
+    br_read_sources(w) := Mux(dispatchToBIQ(w), Cat(readRs2, readRs1), 0.U)
 
     val sources = Seq((readRs1, uop.prs1, uop.lrs1),
       (readRs2 && !(readRs1 && uop.prs1 === uop.prs2), uop.prs2, uop.lrs2))
@@ -1084,6 +1096,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       req.bits.lreg := lreg
       req.bits.br_tag := uop.br_tag
       req.bits.br_mask := uop.br_mask
+      req.bits.refillSlot := dispatchToBIQ(w)
       latestLogicRF.io.refill_reqs(2 * w + src) := req
     }
   }
@@ -1153,6 +1166,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
   rob.io.enq_valids := dis_fire
   rob.io.enq_uops   := dis_uops
+  rob.io.enq_to_biq := dispatchToBIQ
   rob.io.enq_partial_stall := dis_stalls.last // TODO come up with better ROB compacting scheme.
   rob.io.debug_tsc := debug_tsc_reg
   rob.io.csr_stall := csr.io.csr_stall
@@ -1189,11 +1203,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   }
 
   br_iss_unit.io.dis_fire := dis_fire
+  br_iss_unit.io.dispatchToBIQ := dispatchToBIQ
   br_iss_unit.io.dis_uops := dis_uops
   br_iss_unit.io.read_pending := br_read_sources
   br_iss_unit.io.brupdate := brupdate
   for (w <- 0 until coreWidth) {
-    when(dis_fire(w) && BrIssueUnit.usesSlot(dis_uops(w))) {
+    when(dis_fire(w) && dispatchToBIQ(w)) {
       assert(dec_brmask_logic.io.debug_branch_mask(dis_uops(w).br_tag),
         "BIQ enqueue requires a live branch tag")
     }
@@ -1212,6 +1227,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   // Dispatch to issue queues
 
   // Get uops from rename2
+  dispatcher.dispatchToBIQ := dispatchToBIQ
   for (w <- 0 until coreWidth) {
     dispatcher.io.ren_uops(w).valid := dis_fire(w)
     dispatcher.io.ren_uops(w).bits  := dis_uops(w)
@@ -1739,7 +1755,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   br_read_resp.bits.req := br_read_req
   br_read_resp.bits.data := iregfile.io.read_ports(1).data
   latestLogicRF.io.refill_resp := br_read_resp
+  // Background refill responses update LatestLogicRF only and must not target a reused BIQ slot.
   br_iss_unit.io.refill_resp := br_read_resp
+  br_iss_unit.io.refill_resp.valid := br_read_resp.valid && br_read_resp.bits.req.refillSlot
 
   if (enableSFBOpt) {
     pregfile.io.write_ports(0).valid     := jmp_unit.io.iresp.valid && jmp_unit.io.iresp.bits.uop.is_sfb_br

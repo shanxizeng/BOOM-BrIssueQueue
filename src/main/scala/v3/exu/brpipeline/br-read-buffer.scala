@@ -14,6 +14,7 @@ class BrReadRequest(implicit p: Parameters) extends BoomBundle
   val lreg = UInt(lregSz.W)
   val br_tag = UInt(brTagSz.W)
   val br_mask = UInt(maxBrCount.W)
+  val refillSlot = Bool()
 }
 
 class BrReadResponse(implicit p: Parameters) extends BoomBundle
