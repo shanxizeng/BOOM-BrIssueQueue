@@ -157,6 +157,12 @@ abstract class AbstractRenameStage(
  * @param numWbPorts number of int writeback ports
  * @param numWbPorts number of FP writeback ports
  */
+class BiqSrcPreview(pregSz: Int) extends Bundle
+{
+  val prs1 = UInt(pregSz.W)
+  val prs2 = UInt(pregSz.W)
+}
+
 class RenameStage(
   plWidth: Int,
   numPhysRegs: Int,
@@ -166,6 +172,7 @@ class RenameStage(
 {
   val pregSz = log2Ceil(numPhysRegs)
   val rtype = if (float) RT_FLT else RT_FIX
+  val biq_src_preview = IO(Output(Vec(plWidth, new BiqSrcPreview(pregSz))))
 
   //-------------------------------------------------------------
   // Helper Functions
@@ -332,6 +339,10 @@ class RenameStage(
   //-------------------------------------------------------------
   // Outputs
 
+  val alloc_if_dispatched = ren2_uops.zip(ren2_valids).map { case (uop, valid) =>
+    valid && uop.ldst_val && uop.dst_rtype === rtype
+  }
+
   for (w <- 0 until plWidth) {
     val can_allocate = freelist.io.alloc_pregs(w).valid
 
@@ -343,6 +354,16 @@ class RenameStage(
     else       bypassed_uop := ren2_uops(w)
 
     io.ren2_uops(w) := GetNewUopAndBrMask(bypassed_uop, io.brupdate)
+
+    if (!float) {
+      val preview_uop =
+        if (w > 0) BypassAllocations(ren2_uops(w), ren2_uops.slice(0, w), alloc_if_dispatched.slice(0, w))
+        else       ren2_uops(w)
+      biq_src_preview(w).prs1 := preview_uop.prs1
+      biq_src_preview(w).prs2 := preview_uop.prs2
+    } else {
+      biq_src_preview(w) := DontCare
+    }
   }
 
   //-------------------------------------------------------------

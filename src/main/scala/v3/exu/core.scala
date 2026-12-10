@@ -1056,7 +1056,14 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                                if (usingRoCC) p && r else false.B}
 
   // The rename busy table also clears on fast wakeup. A PRF read requires actual writeback.
-  br_read_busy.io.ren_uops := dis_uops
+  // Use precomputed integer source registers so BIQ queries do not wait on older-lane dis_fire.
+  val biq_src_preview = rename_stage.biq_src_preview
+  val br_read_busy_uops = WireInit(dis_uops)
+  for (w <- 0 until coreWidth) {
+    br_read_busy_uops(w).prs1 := biq_src_preview(w).prs1
+    br_read_busy_uops(w).prs2 := biq_src_preview(w).prs2
+  }
+  br_read_busy.io.ren_uops := br_read_busy_uops
   for (w <- 0 until coreWidth) {
     br_read_busy.io.rebusy_reqs(w) := dis_fire(w) &&
       dis_uops(w).ldst_val && dis_uops(w).dst_rtype === RT_FIX && dis_uops(w).pdst =/= 0.U
@@ -1069,17 +1076,27 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val br_read_demand = Wire(Vec(coreWidth, Vec(2, Bool())))
   for (w <- 0 until coreWidth) {
     val uop = dis_uops(w)
+    val prs1 = biq_src_preview(w).prs1
+    val prs2 = biq_src_preview(w).prs2
     val busy = br_read_busy.io.busy_resps(w)
     val eligible = BrIssueUnit.usesSlot(uop)
-    val readRs1 = eligible && !uop.rs1_readable && !busy.prs1_busy && uop.prs1 =/= 0.U
-    val readRs2 = eligible && !uop.rs2_readable && !busy.prs2_busy && uop.prs2 =/= 0.U
+    when (dis_valids(w) && eligible) {
+      assert(uop.lrs1_rtype === RT_FIX && uop.lrs2_rtype === RT_FIX,
+        "BIQ branch must use integer source registers")
+    }
+    when (dis_fire(w) && eligible) {
+      assert(prs1 === uop.prs1 && prs2 === uop.prs2,
+        "BIQ source preview must match dispatched physical source registers")
+    }
+    val readRs1 = eligible && !uop.rs1_readable && !busy.prs1_busy && prs1 =/= 0.U
+    val readRs2 = eligible && !uop.rs2_readable && !busy.prs2_busy && prs2 =/= 0.U
     val earlierProducer = (0 until w).map { older =>
-      val producer = dis_uops(older)
+      val producer = rename_stage.io.ren2_uops(older)
       dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
-        producer.pdst =/= 0.U && (producer.pdst === uop.prs1 || producer.pdst === uop.prs2)
+        producer.pdst =/= 0.U && (producer.pdst === prs1 || producer.pdst === prs2)
     }.foldLeft(false.B)(_ || _)
-    val bothWritten = (uop.prs1 === 0.U || !busy.prs1_busy) &&
-      (uop.prs2 === 0.U || !busy.prs2_busy) && !earlierProducer
+    val bothWritten = (prs1 === 0.U || !busy.prs1_busy) &&
+      (prs2 === 0.U || !busy.prs2_busy) && !earlierProducer
     val routeViaIntIQ = (readRs1 || readRs2) && bothWritten
     dispatchToBIQ(w) := eligible && !routeViaIntIQ
     when (dis_fire(w) && eligible) {
@@ -1087,8 +1104,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     }
     br_read_sources(w) := Mux(dispatchToBIQ(w), Cat(readRs2, readRs1), 0.U)
 
-    val sources = Seq((readRs1, uop.prs1, uop.lrs1),
-      (readRs2 && !(readRs1 && uop.prs1 === uop.prs2), uop.prs2, uop.lrs2))
+    val sources = Seq((readRs1, prs1, uop.lrs1),
+      (readRs2 && !(readRs1 && prs1 === prs2), prs2, uop.lrs2))
     for (((needsRead, preg, lreg), src) <- sources.zipWithIndex) {
       val req = br_read_buffer.io.enq(2 * w + src)
       br_read_demand(w)(src) := dis_valids(w) && needsRead
@@ -1203,9 +1220,21 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     dis_uops(w).rs2_readable := latestLogicRF.io.rs2_readable(w)
   }
 
+  val biq_dis_uops = WireInit(dis_uops)
+  for (w <- 0 until coreWidth) {
+    val prs1 = biq_src_preview(w).prs1
+    val prs2 = biq_src_preview(w).prs2
+    biq_dis_uops(w).prs1 := prs1
+    biq_dis_uops(w).prs2 := prs2
+    biq_dis_uops(w).rs1_valid := prs1 === 0.U || latestLogicRF.io.rs1_valid(w)
+    biq_dis_uops(w).rs1_data  := Mux(prs1 === 0.U, 0.U, latestLogicRF.io.rs1_data(w))
+    biq_dis_uops(w).rs2_valid := prs2 === 0.U || latestLogicRF.io.rs2_valid(w)
+    biq_dis_uops(w).rs2_data  := Mux(prs2 === 0.U, 0.U, latestLogicRF.io.rs2_data(w))
+  }
+
   br_iss_unit.io.dis_fire := dis_fire
   br_iss_unit.io.dispatchToBIQ := dispatchToBIQ
-  br_iss_unit.io.dis_uops := dis_uops
+  br_iss_unit.io.dis_uops := biq_dis_uops
   br_iss_unit.io.read_pending := br_read_sources
   br_iss_unit.io.brupdate := brupdate
   for (w <- 0 until coreWidth) {
