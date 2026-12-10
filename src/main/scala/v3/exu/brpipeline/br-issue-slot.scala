@@ -21,6 +21,7 @@ class BrIssueSlot (
         val brupdate = Input(new BrUpdateInfo())
 
         val write_ports = Flipped(Vec(numWritePorts, Valid(new RegisterFileWritePort(maxPregSz, xLen))))
+        val load_writeback = Input(Bool())
         val brinfo = Output(new BrResolutionInfo())
         val valid = Output(Bool())
         val waiting_for_refill = Output(Bool())
@@ -151,19 +152,28 @@ class BrIssueSlot (
     brinfo.jalr_target    := DontCare
     brinfo.target_offset  := target_offset
 
-    val result_eq = Wire(Bool())
-    val result_lt = Wire(Bool())
-
-    result_eq := rs1_data === rs2_data
-    result_lt := Cat(Mux(is_unsigned, 0.U(1.W), ~rs1_data(xLen - 1)), rs1_data) < Cat(Mux(is_unsigned, 0.U(1.W), ~rs2_data(xLen - 1)), rs2_data)
+    // Select the comparison operands from registered slot state. The writeback
+    // match qualifies the result in parallel with the data comparison.
+    val waitRs1 = !rs1_valid && rs2_valid && !read_pending(0)
+    val waitRs2 = rs1_valid && !rs2_valid && !read_pending(1)
+    val loadPort = io.write_ports(0).bits
+    val compareRs1 = Mux(waitRs1, loadPort.data, rs1_data)
+    val compareRs2 = Mux(waitRs2, loadPort.data, rs2_data)
+    val result_eq = compareRs1 === compareRs2
+    val result_lt =
+        Cat(Mux(is_unsigned, 0.U(1.W), ~compareRs1(xLen - 1)), compareRs1) <
+        Cat(Mux(is_unsigned, 0.U(1.W), ~compareRs2(xLen - 1)), compareRs2)
 
     val live = valid && !io.kill && !IsKilledByBranch(io.brupdate, slot_uop)
+    val loadHitRs1 = waitRs1 && (loadPort.addr === slot_uop.prs1)
+    val loadHitRs2 = waitRs2 && (loadPort.addr === slot_uop.prs2)
+    val loadCompletesBranch = !io.in_uop.valid && io.load_writeback && (loadHitRs1 || loadHitRs2)
     io.waiting_for_refill := live &&
         ((!rs1_valid && read_pending(0)) || (!rs2_valid && read_pending(1)))
     io.waiting_for_writeback := live &&
         ((!rs1_valid && !read_pending(0)) || (!rs2_valid && !read_pending(1)))
 
-    when (live && rs1_valid && rs2_valid) {
+    when (live && ((rs1_valid && rs2_valid) || loadCompletesBranch)) {
         brinfo.valid := true.B
         when (Mux(is_eq, result_eq ^ is_neg, result_lt ^ is_neg)) {
             brinfo.pc_sel := PC_BRJMP

@@ -29,6 +29,7 @@ class BrIssueUnit (
 
         val brupdate = Input(new BrUpdateInfo())
         val write_ports = Flipped(Vec(numWritePorts, Valid(new RegisterFileWritePort(maxPregSz, xLen))))
+        val load_writeback = Input(Bool())
         val kill = Input(Bool())
         val brinfo = Output(Vec(numIssueSlots, new BrResolutionInfo()))
         val waiting_for_refill = Output(Bool())
@@ -67,6 +68,7 @@ class BrIssueUnit (
         slot.kill := io.kill
         slot.brupdate := io.brupdate
         slot.write_ports <> io.write_ports
+        slot.load_writeback := io.load_writeback
         io.brinfo(tag) := slot.brinfo
         io.brinfo(tag).uop.br_tag := tag.U
     }

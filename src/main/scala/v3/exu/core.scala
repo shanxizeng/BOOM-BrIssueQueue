@@ -51,6 +51,7 @@ import FUConstants._
  * Top level core object that connects the Frontend to the rest of the pipeline.
  */
 class BoomCore()(implicit p: Parameters) extends BoomModule
+  with freechips.rocketchip.rocket.constants.MemoryOpConstants
   with HasBoomFrontendParameters // TODO: Don't add this trait
 {
   val io = IO(new Bundle {
@@ -1666,6 +1667,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   iregfile.io.write_ports(0) := WritePort(ll_wbarb.io.out, ipregSz, xLen, RT_FIX)
   latestLogicRF.io.write_ports(0) := WritePort(ll_wbarb.io.out, ipregSz, xLen, RT_FIX)
   br_iss_unit.io.write_ports(0) := WritePort(ll_wbarb.io.out, ipregSz, xLen, RT_FIX)
+  val llWritebackUop = ll_wbarb.io.out.bits.uop
+  br_iss_unit.io.load_writeback := ll_wbarb.io.out.fire && llWritebackUop.uses_ldq &&
+    llWritebackUop.mem_cmd === M_XRD && llWritebackUop.dst_rtype === RT_FIX && llWritebackUop.pdst =/= 0.U
   ll_wbarb.io.in(0) <> mem_resps(0)
   assert (ll_wbarb.io.in(0).ready) // never backpressure the memory unit.
   for (i <- 1 until memWidth) {
