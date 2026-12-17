@@ -101,7 +101,10 @@ class BrIssueUnit (
     val resp_live = ftq_pend_valid && !io.kill && !IsKilledByBranch(io.brupdate, ftq_pend_br_mask)
     val resp_cfi_idx = ((ftq_pend_pc_lob ^
         Mux(io.ftq_resp.entry.start_bank === 1.U, 1.U << log2Ceil(bankBytes), 0.U)))(log2Ceil(fetchWidth), 1)
+    // Fold !next_pc(0) into resp_cfi_ok so unaligned cold/stale FTQ next_pc entries always mispredict
+    // without requiring bit-0 masking inside every BrIssueSlot comparator.
     val resp_cfi_ok = io.ftq_resp.next_val &&
+        !io.ftq_resp.next_pc(0) &&
         io.ftq_resp.entry.cfi_idx.valid &&
         (io.ftq_resp.entry.cfi_idx.bits === resp_cfi_idx)
     val resp_packed = Cat(0.U((xLen - vaddrBitsExtended - 1).W), resp_cfi_ok, io.ftq_resp.next_pc)

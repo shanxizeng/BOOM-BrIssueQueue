@@ -75,7 +75,9 @@ class BrIssueSlot (
         next_rs1_valid := io.in_uop.bits.rs1_valid
         next_rs1_data  := io.in_uop.bits.rs1_data
         next_rs2_valid := Mux(io.in_uop.bits.is_jalr, false.B, io.in_uop.bits.rs2_valid)
-        next_rs2_data  := Mux(io.in_uop.bits.is_jalr, 0.U, io.in_uop.bits.rs2_data)
+        next_rs2_data  := io.in_uop.bits.rs2_data
+        assert(!io.in_uop.bits.is_jalr || !io.in_uop.bits.rs2_valid,
+            "BIQ JALR must enqueue with rs2_valid=false before FTQ fill")
 
         target_offset := ImmGen(io.in_uop.bits.imm_packed, IS_B).asSInt
 
@@ -175,12 +177,13 @@ class BrIssueSlot (
 
     val encodedVa = encodeVirtualAddress(compareRs1, compareRs1)
     val jalrTarget = Cat(encodedVa(vaddrBitsExtended - 1, 1), 0.U(1.W))
-    val cmpRs1 = Mux(
-        slot_uop.is_jalr,
-        Cat(0.U((xLen - vaddrBitsExtended - 1).W), 1.U(1.W), jalrTarget),
-        compareRs1
-    )
-    val result_eq = cmpRs1 === compareRs2
+    val eq_lo = compareRs1(vaddrBits - 1, 1) === compareRs2(vaddrBits - 1, 1)
+    val eq_hi = (compareRs1(xLen - 1, vaddrBits) === compareRs2(xLen - 1, vaddrBits)) &&
+                (compareRs1(0) === compareRs2(0))
+    val result_eq = eq_lo && eq_hi
+    val jalr_eq = eq_lo &&
+                  (jalrTarget(vaddrBits) === compareRs2(vaddrBits)) &&
+                  compareRs2(vaddrBitsExtended)
     val result_lt =
         Cat(Mux(is_unsigned, 0.U(1.W), ~compareRs1(xLen - 1)), compareRs1) <
         Cat(Mux(is_unsigned, 0.U(1.W), ~compareRs2(xLen - 1)), compareRs2)
@@ -194,12 +197,24 @@ class BrIssueSlot (
         ((!rs1_valid && !read_pending(0)) || (!slot_uop.is_jalr && !rs2_valid && !read_pending(1)))
 
     when (live && ((rs1_valid && rs2_valid) || loadCompletesBranch)) {
+        assert(slot_uop.prs1 =/= 0.U || compareRs1 === 0.U,
+            "BIQ p0 rs1 operand must be zero when used for comparison")
+        assert(slot_uop.is_jalr || slot_uop.prs2 =/= 0.U || compareRs2 === 0.U,
+            "BIQ p0 rs2 operand must be zero when used for comparison")
+        when (slot_uop.is_jalr) {
+            assert(rs2_valid, "BIQ JALR must only resolve after FTQ fill sets rs2_valid")
+            assert(jalr_eq === (Cat(0.U((xLen - vaddrBitsExtended - 1).W), 1.U(1.W), jalrTarget) === compareRs2),
+                "Split JALR equality must match full 64-bit comparison")
+        } .otherwise {
+            assert(result_eq === (compareRs1 === compareRs2),
+                "Split branch equality must match full 64-bit comparison")
+        }
         brinfo.valid := true.B
         when (slot_uop.is_jalr) {
             brinfo.cfi_type    := CFI_JALR
             brinfo.pc_sel      := PC_JALR
             brinfo.taken       := true.B
-            brinfo.mispredict  := !result_eq
+            brinfo.mispredict  := !jalr_eq
             brinfo.jalr_target := jalrTarget
         } .otherwise {
             when (Mux(is_eq, result_eq ^ is_neg, result_lt ^ is_neg)) {

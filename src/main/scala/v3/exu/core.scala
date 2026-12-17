@@ -1110,22 +1110,25 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
         producer.pdst =/= 0.U && (producer.pdst === prs1)
     }.foldLeft(false.B)(_ || _)
-    val readRs1 = Mux(eligibleJalr,
-      !uop.rs1_readable && !busy.prs1_busy && !jalrEarlierProducerRs1 && prs1 =/= 0.U,
-      eligible && !uop.rs1_readable && !busy.prs1_busy && prs1 =/= 0.U)
-    val readRs2 = Mux(eligibleJalr,
-      false.B,
-      eligible && !uop.rs2_readable && !busy.prs2_busy && prs2 =/= 0.U)
+    // x0 is always valid in LatestLogicRF. Other logical registers may still
+    // map to p0 after reset or rollback, including on a speculative path.
+    // Route those through IntIQ's zero-aware register read, even if the
+    // other source is busy. The raw PRF refill port does not hardwire p0.
+    val coldP0 = eligible && ((!uop.rs1_valid && prs1 === 0.U) ||
+      (!eligibleJalr && !uop.rs2_valid && prs2 === 0.U))
+    val readRs1 = eligible && !uop.rs1_readable && !busy.prs1_busy &&
+      !(eligibleJalr && jalrEarlierProducerRs1) && prs1 =/= 0.U
+    val readRs2 = eligible && !eligibleJalr && !uop.rs2_readable && !busy.prs2_busy && prs2 =/= 0.U
     val earlierProducer = (0 until w).map { older =>
       val producer = rename_stage.io.ren2_uops(older)
       dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
         producer.pdst =/= 0.U && (producer.pdst === prs1 || producer.pdst === prs2)
     }.foldLeft(false.B)(_ || _)
     val bothWritten = Mux(eligibleJalr,
-      (prs1 === 0.U || !busy.prs1_busy) && !jalrEarlierProducerRs1,
-      (prs1 === 0.U || !busy.prs1_busy) &&
-        (prs2 === 0.U || !busy.prs2_busy) && !earlierProducer)
-    val routeViaIntIQ = (readRs1 || readRs2) && bothWritten
+      !busy.prs1_busy && !jalrEarlierProducerRs1,
+      !busy.prs1_busy &&
+        !busy.prs2_busy && !earlierProducer)
+    val routeViaIntIQ = coldP0 || ((readRs1 || readRs2) && bothWritten)
     dispatchToBIQ(w) := eligible && !routeViaIntIQ
     when (dis_fire(w) && eligible) {
       assert(dispatchToBIQ(w) =/= routeViaIntIQ, "Branch must have exactly one execution path")
@@ -1243,10 +1246,10 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   latestLogicRF.io.dis_fire := dis_fire
 
   for (w <- 0 until coreWidth) {
-    dis_uops(w).rs1_valid := dis_uops(w).prs1 === 0.U || latestLogicRF.io.rs1_valid(w)
-    dis_uops(w).rs1_data  := Mux(dis_uops(w).prs1 === 0.U, 0.U, latestLogicRF.io.rs1_data(w))
-    dis_uops(w).rs2_valid := dis_uops(w).prs2 === 0.U || latestLogicRF.io.rs2_valid(w)
-    dis_uops(w).rs2_data  := Mux(dis_uops(w).prs2 === 0.U, 0.U, latestLogicRF.io.rs2_data(w))
+    dis_uops(w).rs1_valid := latestLogicRF.io.rs1_valid(w)
+    dis_uops(w).rs1_data  := latestLogicRF.io.rs1_data(w)
+    dis_uops(w).rs2_valid := latestLogicRF.io.rs2_valid(w)
+    dis_uops(w).rs2_data  := latestLogicRF.io.rs2_data(w)
     dis_uops(w).rs1_readable := latestLogicRF.io.rs1_readable(w)
     dis_uops(w).rs2_readable := latestLogicRF.io.rs2_readable(w)
   }
@@ -1257,10 +1260,10 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val prs2 = biq_src_preview(w).prs2
     biq_dis_uops(w).prs1 := prs1
     biq_dis_uops(w).prs2 := prs2
-    biq_dis_uops(w).rs1_valid := prs1 === 0.U || latestLogicRF.io.rs1_valid(w)
-    biq_dis_uops(w).rs1_data  := Mux(prs1 === 0.U, 0.U, latestLogicRF.io.rs1_data(w))
-    biq_dis_uops(w).rs2_valid := Mux(dis_uops(w).is_jalr, false.B, prs2 === 0.U || latestLogicRF.io.rs2_valid(w))
-    biq_dis_uops(w).rs2_data  := Mux(dis_uops(w).is_jalr || prs2 === 0.U, 0.U, latestLogicRF.io.rs2_data(w))
+    biq_dis_uops(w).rs1_valid := latestLogicRF.io.rs1_valid(w)
+    biq_dis_uops(w).rs1_data  := latestLogicRF.io.rs1_data(w)
+    biq_dis_uops(w).rs2_valid := Mux(dis_uops(w).is_jalr, false.B, latestLogicRF.io.rs2_valid(w))
+    biq_dis_uops(w).rs2_data  := latestLogicRF.io.rs2_data(w)
   }
 
   br_iss_unit.io.dis_fire := dis_fire
@@ -1523,6 +1526,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val br_read = br_read_buffer.io.deq
   br_read.ready := iss_uops(0).lrs2_rtype === RT_X || !iss_valids(0)
   when (br_read.fire) {
+    // The raw PRF read port does not force p0 to zero.
+    assert(br_read.bits.addr =/= 0.U, "BIQ refill attempted to read physical register p0")
     iregfile.io.read_ports(1).addr := br_read.bits.addr
   }
 
