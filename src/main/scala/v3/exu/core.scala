@@ -596,6 +596,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(39) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.frs3_en && PopCount(Seq(u.prs1_busy, u.prs2_busy, u.prs3_busy)) === 2.U}) // rs1 rs2 rs3 one ready
     event_counters.io.event_signals(40) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.frs3_en && PopCount(Seq(u.prs1_busy, u.prs2_busy, u.prs3_busy)) === 1.U}) // rs1 rs2 rs3 two ready
     event_counters.io.event_signals(41) := PopCount(dis_uops.zipWithIndex.map { case (u, i) => dis_fire(i) && u.frs3_en && PopCount(Seq(u.prs1_busy, u.prs2_busy, u.prs3_busy)) === 0.U}) // rs1 rs2 rs3 ready
+    // Temporarily disabled IQ ready_pop histogram counters (42..92, ~3.3k LUT / ~3.2k FF)
+    // to give Genesys2 placement headroom while keeping all core/BIQ/dispatch counters intact.
+    /*
     // Int IQ: ready insts
     event_counters.io.event_signals(42) := issue_units(0).io.ready_pop === 0.U && issue_units(0).io.valid_pop > 0.U
     event_counters.io.event_signals(43) := issue_units(0).io.ready_pop === 1.U
@@ -650,6 +653,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     event_counters.io.event_signals(90) := fp_pipeline.io.ready_pop === 14.U
     event_counters.io.event_signals(91) := fp_pipeline.io.ready_pop === 15.U
     event_counters.io.event_signals(92) := fp_pipeline.io.ready_pop === 16.U
+    */
 
     // Events 93–95 are reserved for the former BIQ free-slot backpressure.
     event_counters.io.event_signals(96) := PopCount((0 until coreWidth).map(w =>
