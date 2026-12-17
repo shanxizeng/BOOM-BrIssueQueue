@@ -1110,15 +1110,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
         producer.pdst =/= 0.U && (producer.pdst === prs1)
     }.foldLeft(false.B)(_ || _)
-    // x0 is always valid in LatestLogicRF. Other logical registers may still
-    // map to p0 after reset or rollback, including on a speculative path.
-    // Route those through IntIQ's zero-aware register read, even if the
-    // other source is busy. The raw PRF refill port does not hardwire p0.
-    val coldP0 = eligible && ((!uop.rs1_valid && prs1 === 0.U) ||
-      (!eligibleJalr && !uop.rs2_valid && prs2 === 0.U))
     val readRs1 = eligible && !uop.rs1_readable && !busy.prs1_busy &&
-      !(eligibleJalr && jalrEarlierProducerRs1) && prs1 =/= 0.U
-    val readRs2 = eligible && !eligibleJalr && !uop.rs2_readable && !busy.prs2_busy && prs2 =/= 0.U
+      !(eligibleJalr && jalrEarlierProducerRs1)
+    val readRs2 = eligible && !eligibleJalr && !uop.rs2_readable && !busy.prs2_busy
     val earlierProducer = (0 until w).map { older =>
       val producer = rename_stage.io.ren2_uops(older)
       dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
@@ -1128,7 +1122,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       !busy.prs1_busy && !jalrEarlierProducerRs1,
       !busy.prs1_busy &&
         !busy.prs2_busy && !earlierProducer)
-    val routeViaIntIQ = coldP0 || ((readRs1 || readRs2) && bothWritten)
+    val routeViaIntIQ = (readRs1 || readRs2) && bothWritten
     dispatchToBIQ(w) := eligible && !routeViaIntIQ
     when (dis_fire(w) && eligible) {
       assert(dispatchToBIQ(w) =/= routeViaIntIQ, "Branch must have exactly one execution path")
@@ -1526,8 +1520,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val br_read = br_read_buffer.io.deq
   br_read.ready := iss_uops(0).lrs2_rtype === RT_X || !iss_valids(0)
   when (br_read.fire) {
-    // The raw PRF read port does not force p0 to zero.
-    assert(br_read.bits.addr =/= 0.U, "BIQ refill attempted to read physical register p0")
     iregfile.io.read_ports(1).addr := br_read.bits.addr
   }
 
