@@ -313,11 +313,11 @@ class Rob(
     def MatchBank(bank_idx: UInt): Bool = (bank_idx === w.U)
 
     // one bank
-    val rob_val       = RegInit(VecInit(Seq.fill(numRobRows){false.B}))
-    val rob_bsy       = Reg(Vec(numRobRows, Bool()))
-    val rob_unsafe    = Reg(Vec(numRobRows, Bool()))
-    val rob_is_biq    = Reg(Vec(numRobRows, Bool()))
-    val rob_br_tag    = Reg(Vec(numRobRows, UInt(brTagSz.W)))
+    val rob_val         = RegInit(VecInit(Seq.fill(numRobRows){false.B}))
+    val rob_bsy         = Reg(Vec(numRobRows, Bool()))
+    val rob_unsafe      = Reg(Vec(numRobRows, Bool()))
+    val rob_biq_pending = Reg(Vec(numRobRows, Bool()))
+    val rob_br_tag      = Reg(Vec(numRobRows, UInt(brTagSz.W)))
     val rob_uop       = Reg(Vec(numRobRows, new MicroOp()))
     val rob_exception = Reg(Vec(numRobRows, Bool()))
     val rob_predicated = Reg(Vec(numRobRows, Bool())) // Was this instruction predicated out?
@@ -331,16 +331,19 @@ class Rob(
     rob_debug_inst_wdata(w) := io.enq_uops(w).debug_inst
 
     when (io.enq_valids(w)) {
-      rob_val(rob_tail)       := true.B
-      rob_bsy(rob_tail)       := !(io.enq_uops(w).is_fence ||
-                                   io.enq_uops(w).is_fencei)
-      rob_unsafe(rob_tail)    := io.enq_uops(w).unsafe
-      rob_is_biq(rob_tail)    := io.enq_to_biq(w)
-      rob_br_tag(rob_tail)    := io.enq_uops(w).br_tag
-      rob_uop(rob_tail)       := io.enq_uops(w)
-      rob_exception(rob_tail) := io.enq_uops(w).exception
-      rob_predicated(rob_tail)   := false.B
-      rob_fflags(w)(rob_tail)    := 0.U
+      val toBIQ = io.enq_to_biq(w)
+      val enqUop = io.enq_uops(w)
+      val needsIntWB = enqUop.is_jalr && enqUop.ldst_val
+      rob_val(rob_tail)         := true.B
+      rob_bsy(rob_tail)         := !(enqUop.is_fence || enqUop.is_fencei) &&
+                                   (!toBIQ || needsIntWB)
+      rob_unsafe(rob_tail)      := enqUop.unsafe
+      rob_biq_pending(rob_tail) := toBIQ
+      rob_br_tag(rob_tail)      := enqUop.br_tag
+      rob_uop(rob_tail)         := enqUop
+      rob_exception(rob_tail)   := enqUop.exception
+      rob_predicated(rob_tail)  := false.B
+      rob_fflags(w)(rob_tail)   := 0.U
 
       assert (rob_val(rob_tail) === false.B, "[rob] overwriting a valid entry.")
       assert ((io.enq_uops(w).rob_idx >> log2Ceil(coreWidth)) === rob_tail)
@@ -357,7 +360,9 @@ class Rob(
       val row_idx = GetRowIdx(wb_uop.rob_idx)
       when (wb_resp.valid && MatchBank(GetBankIdx(wb_uop.rob_idx))) {
         rob_bsy(row_idx)      := false.B
-        rob_unsafe(row_idx)   := false.B
+        when (!rob_biq_pending(row_idx)) {
+          rob_unsafe(row_idx) := false.B
+        }
         rob_predicated(row_idx)  := wb_resp.bits.predicated
       }
       // TODO check that fflags aren't overwritten
@@ -385,12 +390,12 @@ class Rob(
       }
     }
 
-    // BIQ branches complete via a dedicated 1-bit-per-tag mask instead of generic wb_resps ports.
+    // BIQ branches/JALRs complete via a dedicated 1-bit-per-tag mask instead of generic wb_resps ports.
     for (i <- 0 until numRobRows) {
-      val biq_pending = rob_val(i) && rob_is_biq(i) && rob_bsy(i)
+      val biq_pending = rob_val(i) && rob_biq_pending(i)
       when (biq_pending && io.biq_complete_mask(rob_br_tag(i))) {
-        rob_bsy(i)    := false.B
-        rob_unsafe(i) := false.B
+        rob_biq_pending(i) := false.B
+        rob_unsafe(i)      := false.B
         assert (!rob_predicated(i), "[rob] BIQ branch entry must not be predicated.")
       }
       for (tag <- 0 until maxBrCount) {
@@ -430,7 +435,7 @@ class Rob(
     // Commit or Rollback
 
     // Can this instruction commit? (the check for exceptions/rob_state happens later).
-    can_commit(w) := rob_val(rob_head) && !(rob_bsy(rob_head)) && !io.csr_stall
+    can_commit(w) := rob_val(rob_head) && !rob_bsy(rob_head) && !rob_biq_pending(rob_head) && !io.csr_stall
 
 
     // use the same "com_uop" for both rollback AND commit
@@ -469,6 +474,7 @@ class Rob(
         for (i <- 0 until numRobRows) {
           rob_val(i) := false.B
           rob_bsy(i) := false.B
+          rob_biq_pending(i) := false.B
           rob_uop(i).debug_inst := BUBBLE
         }
       }

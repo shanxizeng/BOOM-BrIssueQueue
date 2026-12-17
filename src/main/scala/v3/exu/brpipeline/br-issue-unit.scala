@@ -13,7 +13,7 @@ object BrIssueUnit {
         uop.is_jalr && uop.imm_packed(LONGEST_IMM_SZ - 1, 8) === 0.U
 
     def isBiqJalr(uop: MicroOp): Bool =
-        isZeroOffsetJalr(uop) && !uop.ldst_val
+        isZeroOffsetJalr(uop)
 
     def usesSlot(uop: MicroOp): Bool =
         (uop.is_br || isBiqJalr(uop)) && uop.allocate_brtag

@@ -1100,9 +1100,6 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     when (dis_valids(w) && eligible) {
       assert(uop.lrs1_rtype === RT_FIX && (uop.is_jalr || uop.lrs2_rtype === RT_FIX),
         "BIQ branch must use integer source registers")
-      when (uop.is_jalr) {
-        assert(uop.ldst === 0.U && !uop.ldst_val, "D1 BIQ JALR must have rd=x0")
-      }
     }
     when (dis_fire(w) && eligible) {
       assert(prs1 === uop.prs1 && (uop.is_jalr || prs2 === uop.prs2),
@@ -1290,11 +1287,30 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   //-------------------------------------------------------------
   // Dispatch to issue queues
 
-  // Get uops from rename2
-  dispatcher.dispatchToBIQ := dispatchToBIQ
+  // Split zero-offset BIQ JALRs with rd != x0: jump resolution runs in BIQ while
+  // an independent link-write micro-op runs in IntIQ -> JMPUnit without rs1 dependence.
+  val splitJalrLink = VecInit((0 until coreWidth).map(w =>
+    dispatchToBIQ(w) && dis_uops(w).is_jalr && dis_uops(w).ldst_val
+  ))
+  val int_dis_uops = WireInit(dis_uops)
+  for (w <- 0 until coreWidth) {
+    when (splitJalrLink(w)) {
+      int_dis_uops(w).uopc          := uopJAL
+      int_dis_uops(w).is_jalr       := false.B
+      int_dis_uops(w).is_jal        := true.B
+      int_dis_uops(w).lrs1_rtype    := RT_X
+      int_dis_uops(w).prs1_busy     := false.B
+      int_dis_uops(w).iw_p1_poisoned := false.B
+    }
+  }
+
+  // Get uops from rename2 (suppress IntIQ enqueue only for BIQ-exclusive uops)
+  dispatcher.dispatchToBIQ := VecInit((0 until coreWidth).map(w =>
+    dispatchToBIQ(w) && !splitJalrLink(w)
+  ))
   for (w <- 0 until coreWidth) {
     dispatcher.io.ren_uops(w).valid := dis_fire(w)
-    dispatcher.io.ren_uops(w).bits  := dis_uops(w)
+    dispatcher.io.ren_uops(w).bits  := int_dis_uops(w)
   }
 
   var iu_idx = 0
