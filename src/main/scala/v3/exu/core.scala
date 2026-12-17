@@ -304,7 +304,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   b2.taken         := oldest_mispredict.taken
   b2.pc_sel        := oldest_mispredict.pc_sel
   b2.uop           := UpdateBrMask(brupdate, oldest_mispredict.uop)
-  b2.jalr_target   := RegNext(jmp_unit.io.brinfo.jalr_target)
+  b2.jalr_target   := oldest_mispredict.jalr_target
   b2.target_offset := oldest_mispredict.target_offset
 
   val oldest_mispredict_ftq_idx = oldest_mispredict_node.ftq_idx
@@ -855,17 +855,21 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val xcpt_pc_req = Wire(Decoupled(UInt(log2Ceil(ftqSz).W)))
   val flush_pc_req = Wire(Decoupled(UInt(log2Ceil(ftqSz).W)))
 
-  val ftq_arb = Module(new Arbiter(UInt(log2Ceil(ftqSz).W), 3))
+  val ftq_arb = Module(new Arbiter(UInt(log2Ceil(ftqSz).W), 4))
 
-  // Order by the oldest. Flushes come from the oldest instructions in pipe
-  // Decoding exceptions come from youngest
+  // Order by the oldest: ROB flush > JMPUnit > BIQ JALR > Decode exception
   ftq_arb.io.in(0) <> flush_pc_req
   ftq_arb.io.in(1) <> jmp_pc_req
-  ftq_arb.io.in(2) <> xcpt_pc_req
+  ftq_arb.io.in(2) <> br_iss_unit.io.ftq_req
+  ftq_arb.io.in(3) <> xcpt_pc_req
 
   // Hookup FTQ
   io.ifu.get_pc(0).ftq_idx := ftq_arb.io.out.bits
   ftq_arb.io.out.ready  := true.B
+
+  br_iss_unit.io.ftq_resp.entry    := io.ifu.get_pc(0).entry
+  br_iss_unit.io.ftq_resp.next_val := io.ifu.get_pc(0).next_val
+  br_iss_unit.io.ftq_resp.next_pc  := io.ifu.get_pc(0).next_pc
 
   // Branch Unit Requests (for JALs) (Should delay issue of JALs if this not ready)
   jmp_pc_req.valid := RegNext(iss_valids(jmp_unit_idx) && iss_uops(jmp_unit_idx).fu_code === FU_JMP)
@@ -1092,27 +1096,45 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val prs2 = biq_src_preview(w).prs2
     val busy = br_read_busy.io.busy_resps(w)
     val eligible = BrIssueUnit.usesSlot(uop)
+    val eligibleJalr = BrIssueUnit.isBiqJalr(uop) && uop.allocate_brtag
     when (dis_valids(w) && eligible) {
-      assert(uop.lrs1_rtype === RT_FIX && uop.lrs2_rtype === RT_FIX,
+      assert(uop.lrs1_rtype === RT_FIX && (uop.is_jalr || uop.lrs2_rtype === RT_FIX),
         "BIQ branch must use integer source registers")
+      when (uop.is_jalr) {
+        assert(uop.ldst === 0.U && !uop.ldst_val, "D1 BIQ JALR must have rd=x0")
+      }
     }
     when (dis_fire(w) && eligible) {
-      assert(prs1 === uop.prs1 && prs2 === uop.prs2,
+      assert(prs1 === uop.prs1 && (uop.is_jalr || prs2 === uop.prs2),
         "BIQ source preview must match dispatched physical source registers")
     }
-    val readRs1 = eligible && !uop.rs1_readable && !busy.prs1_busy && prs1 =/= 0.U
-    val readRs2 = eligible && !uop.rs2_readable && !busy.prs2_busy && prs2 =/= 0.U
+    val jalrEarlierProducerRs1 = (0 until w).map { older =>
+      val producer = rename_stage.io.ren2_uops(older)
+      dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
+        producer.pdst =/= 0.U && (producer.pdst === prs1)
+    }.foldLeft(false.B)(_ || _)
+    val readRs1 = Mux(eligibleJalr,
+      !uop.rs1_readable && !busy.prs1_busy && !jalrEarlierProducerRs1 && prs1 =/= 0.U,
+      eligible && !uop.rs1_readable && !busy.prs1_busy && prs1 =/= 0.U)
+    val readRs2 = Mux(eligibleJalr,
+      false.B,
+      eligible && !uop.rs2_readable && !busy.prs2_busy && prs2 =/= 0.U)
     val earlierProducer = (0 until w).map { older =>
       val producer = rename_stage.io.ren2_uops(older)
       dis_valids(older) && producer.ldst_val && producer.dst_rtype === RT_FIX &&
         producer.pdst =/= 0.U && (producer.pdst === prs1 || producer.pdst === prs2)
     }.foldLeft(false.B)(_ || _)
-    val bothWritten = (prs1 === 0.U || !busy.prs1_busy) &&
-      (prs2 === 0.U || !busy.prs2_busy) && !earlierProducer
+    val bothWritten = Mux(eligibleJalr,
+      (prs1 === 0.U || !busy.prs1_busy) && !jalrEarlierProducerRs1,
+      (prs1 === 0.U || !busy.prs1_busy) &&
+        (prs2 === 0.U || !busy.prs2_busy) && !earlierProducer)
     val routeViaIntIQ = (readRs1 || readRs2) && bothWritten
     dispatchToBIQ(w) := eligible && !routeViaIntIQ
     when (dis_fire(w) && eligible) {
       assert(dispatchToBIQ(w) =/= routeViaIntIQ, "Branch must have exactly one execution path")
+      when (eligibleJalr && dispatchToBIQ(w)) {
+        assert(!readRs1 && !readRs2, "BIQ JALR must not allocate operand refill requests")
+      }
     }
     br_read_sources(w) := Mux(dispatchToBIQ(w), Cat(readRs2, readRs1), 0.U)
 
@@ -1240,8 +1262,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     biq_dis_uops(w).prs2 := prs2
     biq_dis_uops(w).rs1_valid := prs1 === 0.U || latestLogicRF.io.rs1_valid(w)
     biq_dis_uops(w).rs1_data  := Mux(prs1 === 0.U, 0.U, latestLogicRF.io.rs1_data(w))
-    biq_dis_uops(w).rs2_valid := prs2 === 0.U || latestLogicRF.io.rs2_valid(w)
-    biq_dis_uops(w).rs2_data  := Mux(prs2 === 0.U, 0.U, latestLogicRF.io.rs2_data(w))
+    biq_dis_uops(w).rs2_valid := Mux(dis_uops(w).is_jalr, false.B, prs2 === 0.U || latestLogicRF.io.rs2_valid(w))
+    biq_dis_uops(w).rs2_data  := Mux(dis_uops(w).is_jalr || prs2 === 0.U, 0.U, latestLogicRF.io.rs2_data(w))
   }
 
   br_iss_unit.io.dis_fire := dis_fire
@@ -1891,7 +1913,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   }
 
 
-  rob.io.biq_complete_mask := VecInit(br_iss_unit.io.brinfo.map(b => RegNext(b.valid, false.B))).asUInt
+  rob.io.biq_complete_mask := VecInit(
+    brinfos.slice(exe_units.alu_units.size, exe_units.alu_units.size + maxBrCount).map(_.valid)
+  ).asUInt
 
   require (cnt == rob.numWakeupPorts)
   require (f_cnt == rob.numFpuPorts)
