@@ -877,6 +877,18 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   jmp_unit.io.get_ftq_pc.next_val         := io.ifu.get_pc(0).next_val
   jmp_unit.io.get_ftq_pc.next_pc          := io.ifu.get_pc(0).next_pc
 
+  val jmp_pc_req_fired = RegNext(jmp_pc_req.fire, false.B)
+  val jmp_pc_req_ftq_idx = RegNext(jmp_pc_req.bits)
+  val jmp_ex1_req = jmp_unit.io.req
+  val jmp_ex1_live = jmp_ex1_req.valid &&
+    !jmp_ex1_req.bits.kill &&
+    !IsKilledByBranch(brupdate, jmp_ex1_req.bits.uop) &&
+    jmp_ex1_req.bits.uop.fu_code === FU_JMP
+  when (jmp_ex1_live) {
+    assert(jmp_pc_req_fired && jmp_pc_req_ftq_idx === jmp_ex1_req.bits.uop.ftq_idx,
+      "[core] Surviving FU_JMP in EX1 did not match previous cycle's granted FTQ PC request.")
+  }
+
 
   // Frontend Exception Requests
   val xcpt_idx = PriorityEncoder(dec_xcpts)
