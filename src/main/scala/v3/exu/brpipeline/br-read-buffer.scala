@@ -30,6 +30,7 @@ class BrReadBuffer(enqWidth: Int, bufferSize: Int)(implicit p: Parameters) exten
     val enq = Vec(enqWidth, Flipped(Valid(new BrReadRequest)))
     val free = Output(UInt(log2Ceil(bufferSize + 1).W))
     val deq = Decoupled(new BrReadRequest)
+    val head_refill_slot = Output(Bool())
     val brupdate = Input(new BrUpdateInfo)
     val kill = Input(Bool())
   })
@@ -46,6 +47,8 @@ class BrReadBuffer(enqWidth: Int, bufferSize: Int)(implicit p: Parameters) exten
   }
 
   val empty = count === 0.U
+  // Purely registered head status used to gate BIQ FTQ requests without coupling PRF read timing.
+  io.head_refill_slot := !empty && slots(head).refillSlot
   val headKilled = killed(head) || IsKilledByBranch(io.brupdate, slots(head).br_mask)
   io.deq.valid := !io.kill && !empty && !headKilled
   io.deq.bits := slots(head)

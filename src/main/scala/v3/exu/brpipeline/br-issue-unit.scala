@@ -107,7 +107,11 @@ class BrIssueUnit (
         !io.ftq_resp.next_pc(0) &&
         io.ftq_resp.entry.cfi_idx.valid &&
         (io.ftq_resp.entry.cfi_idx.bits === resp_cfi_idx)
-    val resp_packed = Cat(0.U((xLen - vaddrBitsExtended - 1).W), resp_cfi_ok, io.ftq_resp.next_pc)
+    assert(!(io.refill_resp.valid && resp_live), "BIQ refill and FTQ fill must not collide")
+    val shared_fill_data = Cat(
+        io.refill_resp.bits.data(xLen - 1, vaddrBitsExtended + 1),
+        Mux(resp_live, Cat(resp_cfi_ok, io.ftq_resp.next_pc), io.refill_resp.bits.data(vaddrBitsExtended, 0))
+    )
 
     // Decode already assigned a unique tag to each in-flight branch.
     for ((slot, tag) <- slots.map(_.io).zipWithIndex) {
@@ -119,11 +123,10 @@ class BrIssueUnit (
         slot.in_read_pending := Mux1H(writes, io.read_pending)
         slot.refill.valid := io.refill_resp.valid && io.refill_resp.bits.req.br_tag === tag.U
         slot.refill.bits.addr := io.refill_resp.bits.req.addr
-        slot.refill.bits.data := io.refill_resp.bits.data
+        slot.refill.bits.data := shared_fill_data
 
         slot.ftq_fill.valid := resp_live && (ftq_pend_tag === tag.U)
-        slot.ftq_fill.bits.data := resp_packed
-        slot.ftq_fill.bits.next_val := io.ftq_resp.next_val
+        slot.ftq_fill.bits := io.ftq_resp.next_val
 
         assert(PopCount(writes) <= 1.U, "Multiple BIQ enqueues share a branch tag")
         when(slot.in_uop.valid) {

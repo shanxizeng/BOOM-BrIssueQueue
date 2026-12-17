@@ -860,7 +860,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   // Order by the oldest: ROB flush > JMPUnit > BIQ JALR > Decode exception
   ftq_arb.io.in(0) <> flush_pc_req
   ftq_arb.io.in(1) <> jmp_pc_req
-  ftq_arb.io.in(2) <> br_iss_unit.io.ftq_req
+  // Yield BIQ FTQ lookup when BrReadBuffer's head is a BIQ slot refill so refill_resp
+  // and FTQ fill never collide on the shared BIQ write bus, leaving PRF read timing untouched.
+  val block_biq_ftq = br_read_buffer.io.head_refill_slot
+  ftq_arb.io.in(2).valid       := br_iss_unit.io.ftq_req.valid && !block_biq_ftq
+  ftq_arb.io.in(2).bits        := br_iss_unit.io.ftq_req.bits
+  br_iss_unit.io.ftq_req.ready := ftq_arb.io.in(2).ready && !block_biq_ftq
   ftq_arb.io.in(3) <> xcpt_pc_req
 
   // Hookup FTQ

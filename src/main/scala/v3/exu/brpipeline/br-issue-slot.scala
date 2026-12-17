@@ -8,11 +8,6 @@ import org.chipsalliance.cde.config.Parameters
 import boom.v3.common._
 import boom.v3.util._
 
-class BrFtqFill(implicit p: Parameters) extends BoomBundle {
-    val data     = UInt(xLen.W)
-    val next_val = Bool()
-}
-
 class BrIssueSlot (
     val numWritePorts: Int
 ) (implicit p: Parameters) extends BoomModule
@@ -22,7 +17,7 @@ class BrIssueSlot (
         val in_uop = Flipped(Valid(new MicroOp()))
         val in_read_pending = Input(UInt(2.W))
         val refill = Flipped(Valid(new RegisterFileWritePort(ipregSz, xLen)))
-        val ftq_fill = Flipped(Valid(new BrFtqFill))
+        val ftq_fill = Flipped(Valid(Bool()))
 
         val kill = Input(Bool())
         val brupdate = Input(new BrUpdateInfo())
@@ -119,33 +114,30 @@ class BrIssueSlot (
         }
     }
 
+    val fillRs1 = io.refill.valid && read_pending(0) && !rs1_valid && io.refill.bits.addr === slot_uop.prs1
+    val fillRs2 = io.refill.valid && read_pending(1) && !rs2_valid && io.refill.bits.addr === slot_uop.prs2
     when (io.refill.valid) {
         assert(!slot_uop.is_jalr, "BIQ JALR must not receive operand refill")
-        val fillRs1 = read_pending(0) && !rs1_valid && io.refill.bits.addr === slot_uop.prs1
-        val fillRs2 = read_pending(1) && !rs2_valid && io.refill.bits.addr === slot_uop.prs2
         assert(valid && (fillRs1 || fillRs2), "Branch read response has no waiting operand")
-        when (fillRs1) {
-            rs1_valid := true.B
-            rs1_data := io.refill.bits.data
-        }
-        when (fillRs2) {
-            rs2_valid := true.B
-            rs2_data := io.refill.bits.data
-        }
     }
 
     val live = valid && !io.kill && !IsKilledByBranch(io.brupdate, slot_uop)
 
-    // FTQ prediction response populates rs2_data/rs2_valid for JALR slots.
+    // FTQ prediction response shares the refill data bus to populate rs2_data(40:0)/rs2_valid for JALR slots.
     // Guard against stale responses colliding with a newly enqueued slot on the same tag.
-    when (io.ftq_fill.valid && !io.in_uop.valid && live && slot_uop.is_jalr && !rs2_valid) {
-        when (io.ftq_fill.bits.next_val || rs1_valid) {
-            rs2_valid := true.B
-            rs2_data  := io.ftq_fill.bits.data
-            ftq_deferred := false.B
-        } .otherwise {
-            ftq_deferred := true.B
-        }
+    val ftqFillHit = io.ftq_fill.valid && !io.in_uop.valid && live && slot_uop.is_jalr && !rs2_valid
+    val ftqFillCommit = ftqFillHit && (io.ftq_fill.bits || rs1_valid)
+
+    when (fillRs1) {
+        rs1_valid := true.B
+        rs1_data := io.refill.bits.data
+    }
+    when (fillRs2 || ftqFillCommit) {
+        rs2_valid := true.B
+        rs2_data := io.refill.bits.data
+    }
+    when (ftqFillHit) {
+        ftq_deferred := !ftqFillCommit
     }
 
     val brinfo = Wire(new BrResolutionInfo)
@@ -203,8 +195,8 @@ class BrIssueSlot (
             "BIQ p0 rs2 operand must be zero when used for comparison")
         when (slot_uop.is_jalr) {
             assert(rs2_valid, "BIQ JALR must only resolve after FTQ fill sets rs2_valid")
-            assert(jalr_eq === (Cat(0.U((xLen - vaddrBitsExtended - 1).W), 1.U(1.W), jalrTarget) === compareRs2),
-                "Split JALR equality must match full 64-bit comparison")
+            assert(jalr_eq === (Cat(1.U(1.W), jalrTarget(vaddrBits, 1)) === compareRs2(vaddrBitsExtended, 1)),
+                "Split JALR equality must match full target comparison")
         } .otherwise {
             assert(result_eq === (compareRs1 === compareRs2),
                 "Split branch equality must match full 64-bit comparison")
